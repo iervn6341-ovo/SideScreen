@@ -7,15 +7,54 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 echo "🔨 Building Android Client..."
 cd "$ROOT_DIR/AndroidClient"
 
-# Set JAVA_HOME for Android Studio's bundled JDK
-export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+is_java_17() {
+    [ -x "$1/bin/java" ] || return 1
+    "$1/bin/java" -version 2>&1 | grep -q 'version "17\.'
+}
 
-# Check if Java is available
-if [ ! -d "$JAVA_HOME" ]; then
-    echo "❌ Java not found at: $JAVA_HOME"
-    echo "   Please install Android Studio or set JAVA_HOME manually"
+# Prefer Java 17 explicitly. Android Gradle Plugin 8.x is not ready for very
+# new JDKs such as Java 26, even when JAVA_HOME points at one.
+if [ -n "${JAVA_HOME:-}" ] && is_java_17 "$JAVA_HOME"; then
+    :
+elif is_java_17 "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"; then
+    export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+elif is_java_17 "/usr/local/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"; then
+    export JAVA_HOME="/usr/local/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+elif is_java_17 "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; then
+    export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+else
+    DETECTED_JAVA_HOME=$(/usr/libexec/java_home -v 17 2>/dev/null || true)
+    if [ -n "$DETECTED_JAVA_HOME" ] && is_java_17 "$DETECTED_JAVA_HOME"; then
+        export JAVA_HOME="$DETECTED_JAVA_HOME"
+    fi
+fi
+
+if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/java" ]; then
+    echo "❌ Java 17 not found"
+    echo "   Please install Android Studio or a JDK 17, then rerun this script"
     exit 1
 fi
+
+echo "☕ Using JAVA_HOME: $JAVA_HOME"
+
+is_android_sdk() {
+    [ -d "$1/platforms/android-34" ] && [ -d "$1/build-tools" ]
+}
+
+if [ -n "${ANDROID_HOME:-}" ] && is_android_sdk "$ANDROID_HOME"; then
+    :
+elif is_android_sdk "$HOME/Library/Android/sdk"; then
+    export ANDROID_HOME="$HOME/Library/Android/sdk"
+elif is_android_sdk "/opt/homebrew/share/android-commandlinetools"; then
+    export ANDROID_HOME="/opt/homebrew/share/android-commandlinetools"
+else
+    echo "❌ Android SDK not found"
+    echo "   Please install Android SDK Platform 34 and Build Tools, then rerun this script"
+    exit 1
+fi
+
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+echo "🤖 Using ANDROID_HOME: $ANDROID_HOME"
 
 ./gradlew assembleDebug
 

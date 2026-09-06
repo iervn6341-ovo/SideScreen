@@ -5,19 +5,27 @@ import ApplicationServices
 import os.log
 @preconcurrency import ScreenCaptureKit
 
-// Debug file logger - writes to /tmp/sidescreen.log
+// Debug file logger - writes to /tmp/sidescreen.log.
+// Uses a persistent handle and a utility-QoS serial queue: debugLog is called
+// from the encode and network queues, and the old open/seek/write/close per
+// call put synchronous file I/O on the streaming hot path.
+private let debugLogQueue = DispatchQueue(label: "com.sidescreen.debuglog", qos: .utility)
+private let debugLogHandle: FileHandle? = {
+    let path = "/tmp/sidescreen.log"
+    if !FileManager.default.fileExists(atPath: path) {
+        FileManager.default.createFile(atPath: path, contents: nil)
+    }
+    let handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: path))
+    handle?.seekToEndOfFile()
+    return handle
+}()
+
 func debugLog(_ message: String) {
     let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-    let line = "[\(timestamp)] \(message)\n"
     print(message)
-    if let data = line.data(using: .utf8) {
-        let url = URL(fileURLWithPath: "/tmp/sidescreen.log")
-        if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(data)
-            handle.closeFile()
-        } else {
-            try? data.write(to: url)
+    debugLogQueue.async {
+        if let data = "[\(timestamp)] \(message)\n".data(using: .utf8) {
+            debugLogHandle?.write(data)
         }
     }
 }
@@ -61,9 +69,118 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var permissionCheckTimer: Timer?
     private var statusRefreshTimer: Timer?
     var isDaemonMode = false // Deprecated: keeping variable for ABI compatibility but unused
+    private var activeLogicalSize = StreamResolutionPolicy.Size(width: 1920, height: 1200)
+    private var activePhysicalSize = StreamResolutionPolicy.Size(width: 1920, height: 1200)
+    private var activeHiDPI = false
+    private var activeRefreshRate = 60
+    private var negotiatedClientRenderSize: StreamResolutionPolicy.Size?
+    private var negotiatedCodec: StreamCodec = .hevc
+
+    private func streamingEncodeSize(
+        logicalWidth: Int,
+        logicalHeight: Int,
+        hiDPI: Bool,
+        refreshRate: Int,
+        bitrateMbps: Int
+    ) -> (width: Int, height: Int) {
+        let physicalScale = hiDPI ? 2 : 1
+        let result = StreamResolutionPolicy.resolve(
+            logical: .init(width: logicalWidth, height: logicalHeight),
+            physical: .init(
+                width: logicalWidth * physicalScale,
+                height: logicalHeight * physicalScale
+            ),
+            clientRender: nil,
+            hiDPI: hiDPI,
+            refreshRate: refreshRate,
+            bitrateMbps: bitrateMbps,
+            quality: settings.effectiveQuality,
+            gamingBoost: settings.gamingBoost,
+            codec: .hevc
+        )
+        return (result.width, result.height)
+    }
+
+    private func negotiatedStreamSize(codec: StreamCodec) -> StreamResolutionPolicy.Size {
+        StreamResolutionPolicy.resolve(
+            logical: activeLogicalSize,
+            physical: activePhysicalSize,
+            clientRender: negotiatedClientRenderSize,
+            hiDPI: activeHiDPI,
+            refreshRate: activeRefreshRate,
+            bitrateMbps: settings.effectiveBitrate,
+            quality: settings.effectiveQuality,
+            gamingBoost: settings.gamingBoost,
+            codec: codec
+        )
+    }
+
+    private func applyCurrentProfileToActiveStream() {
+        guard settings.isRunning, let capture = screenCapture else { return }
+        let size = negotiatedStreamSize(codec: negotiatedCodec)
+        let codec = negotiatedCodec
+        let bitrate = settings.effectiveBitrate
+        let quality = settings.effectiveQuality
+        let gamingBoost = settings.gamingBoost
+        let frameRate = activeRefreshRate
+        let rotation = settings.rotation
+        let server = streamingServer
+        let pausedActiveStream = server?.beginStreamReconfiguration() ?? false
+
+        Task { [weak capture] in
+            guard let capture else { return }
+            do {
+                try await capture.reconfigureStream(
+                    width: size.width,
+                    height: size.height,
+                    codec: codec,
+                    bitrateMbps: bitrate,
+                    quality: quality,
+                    gamingBoost: gamingBoost,
+                    frameRate: frameRate
+                )
+                server?.updateDisplaySize(
+                    width: size.width,
+                    height: size.height,
+                    rotation: rotation
+                )
+            } catch {
+                debugLog("Profile-driven stream reconfiguration failed: \(error)")
+                if pausedActiveStream {
+                    server?.cancelStreamReconfiguration()
+                }
+            }
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         print("✅ App launched")
+
+        let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        workspaceNotifications.addObserver(
+            self,
+            selector: #selector(workspaceWillSleep(_:)),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        workspaceNotifications.addObserver(
+            self,
+            selector: #selector(workspaceScreensDidSleep(_:)),
+            name: NSWorkspace.screensDidSleepNotification,
+            object: nil
+        )
+        workspaceNotifications.addObserver(
+            self,
+            selector: #selector(workspaceDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        workspaceNotifications.addObserver(
+            self,
+            selector: #selector(workspaceScreensDidWake(_:)),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
 
         // Create menu bar item
         setupMenuBar()
@@ -118,6 +235,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func workspaceWillSleep(_ notification: Notification) {
+        screenCapture?.prepareForSystemSleep()
+    }
+
+    @objc private func workspaceScreensDidSleep(_ notification: Notification) {
+        screenCapture?.prepareForSystemSleep()
+    }
+
+    @objc private func workspaceDidWake(_ notification: Notification) {
+        screenCapture?.resumeAfterSystemWake()
+    }
+
+    @objc private func workspaceScreensDidWake(_ notification: Notification) {
+        screenCapture?.resumeAfterSystemWake()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             showSettings()
@@ -125,8 +258,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    /// Tick counter for refreshStatusIndicators throttling.
+    private var statusTickCount = 0
+
     @MainActor
     private func refreshStatusIndicators() {
+        statusTickCount &+= 1
+
+        // While actively streaming to a connected client, ADB/WiFi probing is
+        // pure overhead: every tick spawns adb subprocesses that compete with
+        // the capture/encode pipeline for scheduling. The checklist UI is
+        // hidden behind an active stream anyway — poll at 1/5 rate (10s) and
+        // keep only the lightweight lastConnected refresh below at full rate.
+        let streamingActive = settings.isRunning && settings.clientConnected
+        if streamingActive, let name = currentWirelessDevice {
+            pairedDeviceStore.upsert(name: name, lastConnected: Date())
+        }
+        if streamingActive && statusTickCount % 5 != 0 {
+            return
+        }
+
         settings.adbInstalled = StatusDetector.adbInstalled()
         settings.wifiConnected = StatusDetector.wifiReachable()
         settings.listeningAddress = LANAddressResolver.primaryIPv4()
@@ -144,13 +295,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task.detached { [weak self] in
             let devices = StatusDetector.usbDevices()
             let reverseOK = StatusDetector.adbReverseConfigured(port: port)
+            let controlPort = port >= Int(UInt16.max) ? port : port + 1
+            let controlReverseOK = controlPort == port || StatusDetector.adbReverseConfigured(port: controlPort)
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
                 
                 let isConnected = !devices.isEmpty
 
                 self.settings.usbDeviceConnected = isConnected
-                self.settings.adbReverseConfigured = reverseOK
+                self.settings.adbReverseConfigured = reverseOK && controlReverseOK
 
                 // Self-healing USB bridge (level-triggered, not edge-triggered):
                 // whenever we are in USB mode with the server running and a
@@ -161,7 +314,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.settings.connectionMode == .usb
                     && isConnected
                     && self.settings.isRunning
-                    && !reverseOK {
+                    && !(reverseOK && controlReverseOK) {
                     debugLog("🔌 USB bridge missing while running — (re)establishing adb reverse")
                     Task { await self.setupADBReverse() }
                 }
@@ -200,25 +353,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] gamingBoost in
                 guard let self = self, self.settings.isRunning else { return }
                 print("🎮 Gaming Boost \(gamingBoost ? "ENABLED" : "DISABLED")")
-                self.screenCapture?.updateEncoderSettings(
-                    bitrateMbps: self.settings.effectiveBitrate,
-                    quality: self.settings.effectiveQuality,
-                    gamingBoost: gamingBoost
-                )
+                self.applyCurrentProfileToActiveStream()
             }
             .store(in: &cancellables)
 
         // Observer cho bitrate/quality changes (chỉ khi không gaming boost)
+        // Debounced: dragging the bitrate slider emits every step, and each
+        // emission tears down and rebuilds the VT compression session. Rebuild
+        // once after the user settles instead of dozens of times mid-drag.
         Publishers.CombineLatest(settings.$bitrate, settings.$quality)
             .dropFirst()
+            .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
             .sink { [weak self] bitrate, quality in
                 guard let self = self, self.settings.isRunning, !self.settings.gamingBoost else { return }
-                print("⚙️ Settings updated: \(bitrate)Mbps, \(quality)")
-                self.screenCapture?.updateEncoderSettings(
-                    bitrateMbps: bitrate,
-                    quality: quality,
-                    gamingBoost: false
-                )
+                print("⚙️ Settings updated: \(bitrate)Mbps (effective \(self.settings.effectiveBitrate)), \(quality)")
+                self.applyCurrentProfileToActiveStream()
             }
             .store(in: &cancellables)
 
@@ -365,8 +514,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Setup ADB reverse port forwarding for USB connection
     func setupADBReverse() async {
         let port = settings.port
-        print("🔌 Setting up ADB reverse for port \(port)...")
-        debugLog("🔌 setupADBReverse() invoked for port \(port)...")
+        let controlPort = port == UInt16.max ? port : port &+ 1
+        print("🔌 Setting up ADB reverse for ports \(port), \(controlPort)...")
+        debugLog("🔌 setupADBReverse() invoked for ports \(port), \(controlPort)...")
 
         await Task.detached(priority: .utility) {
             // Try common adb paths
@@ -418,32 +568,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             // Retry adb reverse up to 3 times — handles first-install authorization delay
             for attempt in 1...3 {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: finalAdbPath)
-                process.arguments = ["reverse", "tcp:\(port)", "tcp:\(port)"]
+                let okMain = Self.runADBReverse(adbPath: finalAdbPath, port: port)
+                let okControl = controlPort == port || Self.runADBReverse(adbPath: finalAdbPath, port: controlPort)
 
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-
-                do {
-                    try process.run()
-                    process.waitUntilExit()
-
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-
-                    if process.terminationStatus == 0 {
-                        print("✅ ADB reverse setup successful: tcp:\(port) -> tcp:\(port)")
-                        return
-                    } else {
-                        print("⚠️  ADB reverse attempt \(attempt)/3 failed: \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
-                        if attempt < 3 {
-                            try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        }
-                    }
-                } catch {
-                    print("⚠️  Failed to run ADB (attempt \(attempt)/3): \(error.localizedDescription)")
+                if okMain && okControl {
+                    print("✅ ADB reverse setup successful: tcp:\(port) and tcp:\(controlPort)")
+                    return
+                } else {
+                    print("⚠️  ADB reverse attempt \(attempt)/3 failed")
                     if attempt < 3 {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
                     }
@@ -452,6 +584,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             print("💡 Make sure Android device is connected via USB with debugging enabled")
         }.value
+    }
+
+    private static func runADBReverse(adbPath: String, port: UInt16) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: adbPath)
+        process.arguments = ["reverse", "tcp:\(port)", "tcp:\(port)"]
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8) ?? ""
+            if process.terminationStatus == 0 {
+                debugLog("ADB reverse OK: tcp:\(port) -> tcp:\(port)")
+                return true
+            }
+            debugLog("ADB reverse failed for \(port): \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
+            return false
+        } catch {
+            debugLog("Failed to run ADB reverse for \(port): \(error.localizedDescription)")
+            return false
+        }
     }
 
     @MainActor
@@ -489,10 +648,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Create virtual display and run ADB setup in parallel
             virtualDisplayManager = VirtualDisplayManager()
             let size = settings.resolutionSize
+            let refreshRate = settings.effectiveRefreshRate
+            let streamSize = streamingEncodeSize(
+                logicalWidth: size.width,
+                logicalHeight: size.height,
+                hiDPI: settings.hiDPI,
+                refreshRate: refreshRate,
+                bitrateMbps: settings.effectiveBitrate
+            )
             try virtualDisplayManager?.createDisplay(
                 width: size.width,
                 height: size.height,
-                refreshRate: settings.refreshRate,
+                refreshRate: refreshRate,
                 hiDPI: settings.hiDPI,
                 name: "SideScreen"
             )
@@ -531,6 +698,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             // Setup capture
             guard let displayID = virtualDisplayManager?.displayID else { return }
+            let physicalSize = ScreenCapture.physicalSize(for: displayID)
+            activeLogicalSize = .init(width: size.width, height: size.height)
+            activePhysicalSize = .init(width: physicalSize.width, height: physicalSize.height)
+            activeHiDPI = settings.hiDPI
+            activeRefreshRate = refreshRate
+            negotiatedClientRenderSize = nil
+            negotiatedCodec = .hevc
             screenCapture = try await ScreenCapture()
             screenCapture?.onCaptureMethodChanged = { [weak self] method in
                 guard let self = self else { return }
@@ -539,11 +713,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.settings.captureMethod = method
                 }
             }
-            try await screenCapture?.setupForVirtualDisplay(displayID, refreshRate: settings.effectiveRefreshRate)
+            try await screenCapture?.setupForVirtualDisplay(
+                displayID,
+                refreshRate: refreshRate,
+                encodeWidth: streamSize.width,
+                encodeHeight: streamSize.height
+            )
 
             // Setup server
             streamingServer = StreamingServer(port: settings.port)
             streamingServer?.touchEnabled = settings.touchEnabled
+            // Clients that understand it will drive their display mode and
+            // decoder at this rate instead of guessing from the panel.
+            streamingServer?.targetFps = refreshRate
             if settings.connectionMode == .wireless {
                 streamingServer?.expectedAuthToken = WirelessAuth.loadOrCreate()
                 streamingServer?.onWirelessClientPaired = { [weak self] deviceName in
@@ -555,36 +737,61 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-            // Send the LOGICAL resolution that the user picked. The H.264 SPS in
-            // the stream still carries the true physical pixel dimensions, so the
-            // Android decoder/MediaCodec sets up correctly regardless. Sending the
-            // logical dimensions here makes the resolution overlay on Android
-            // match the Mac's resolution dropdown (e.g. "2560x1600" instead of
-            // the HiDPI-doubled "5120x3200").
-            streamingServer?.setDisplaySize(width: size.width, height: size.height, rotation: settings.rotation)
+            // Initial fallback for legacy clients. Renderer-aware clients hold
+            // startup until the negotiated profile size replaces this value.
+            streamingServer?.setDisplaySize(width: streamSize.width, height: streamSize.height, rotation: settings.rotation)
             streamingServer?.onClientConnected = { [weak self] in
                 guard let self = self else { return }
+                self.screenCapture?.resetKeyframeRequestThrottle()
                 self.screenCapture?.requestKeyframeOrReplayCachedFrame(force: true)
                 Task { @MainActor in
                     self.settings.clientConnected = true
                 }
             }
-            // Runs synchronously on the server's network queue BEFORE the
-            // display config is sent, so the config below carries the right
-            // dimensions for the negotiated codec.
-            streamingServer?.onCodecNegotiated = { [weak self] codec in
-                guard let self = self, let capture = self.screenCapture else { return }
-                capture.setCodec(codec)
-                switch codec {
-                case .hevc:
-                    // Logical user-picked resolution, exactly as at startup.
-                    self.streamingServer?.setDisplaySize(width: size.width, height: size.height, rotation: self.settings.rotation)
-                case .h264:
-                    // Clamped physical encode size: the client must configure
-                    // its (weak) AVC decoder within its supported range, and
-                    // this matches what the stream's SPS will carry.
-                    let enc = capture.encodeSize(for: .h264)
-                    self.streamingServer?.setDisplaySize(width: enc.width, height: enc.height, rotation: self.settings.rotation)
+            // Display config is held until Android reports its renderer and the
+            // capture + encoder pipeline has adopted the exact negotiated size.
+            streamingServer?.onStreamPreparationRequested = {
+                [weak self] codec, clientWidth, clientHeight, completion in
+                guard let self, let capture = self.screenCapture else {
+                    completion(0, 0)
+                    return
+                }
+
+                if let clientWidth, let clientHeight {
+                    self.negotiatedClientRenderSize = .init(
+                        width: clientWidth,
+                        height: clientHeight
+                    )
+                } else {
+                    self.negotiatedClientRenderSize = nil
+                }
+                self.negotiatedCodec = codec
+                let negotiated = self.negotiatedStreamSize(codec: codec)
+                let bitrate = self.settings.effectiveBitrate
+                let quality = self.settings.effectiveQuality
+                let gamingBoost = self.settings.gamingBoost
+
+                Task {
+                    do {
+                        try await capture.reconfigureStream(
+                            width: negotiated.width,
+                            height: negotiated.height,
+                            codec: codec,
+                            bitrateMbps: bitrate,
+                            quality: quality,
+                            gamingBoost: gamingBoost,
+                            frameRate: refreshRate
+                        )
+                        debugLog(
+                            "Resolution negotiation: source \(physicalSize.width)x\(physicalSize.height), " +
+                                "client \(clientWidth ?? 0)x\(clientHeight ?? 0), " +
+                                "profile \(quality), stream \(negotiated.width)x\(negotiated.height)"
+                        )
+                        completion(negotiated.width, negotiated.height)
+                    } catch {
+                        debugLog("Unable to prepare negotiated stream: \(error)")
+                        completion(0, 0)
+                    }
                 }
             }
             streamingServer?.onKeyframeRequested = { [weak self] force in
@@ -624,7 +831,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 bitrateMbps: settings.effectiveBitrate,
                 quality: settings.effectiveQuality,
                 gamingBoost: settings.gamingBoost,
-                frameRate: settings.effectiveRefreshRate
+                frameRate: refreshRate
             )
 
             await MainActor.run {
@@ -852,9 +1059,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if timeSinceLastMove < 50_000_000 {
                 let threshold: CGFloat = 2.0
                 if abs(lastScrollDeltaX) > threshold || abs(lastScrollDeltaY) > threshold {
+                    // Halved from 6.0 when the momentum tick went 16ms → 8ms so
+                    // pixels-per-second and total travel distance stay the same.
                     startMomentumScroll(
-                        velocityX: lastScrollDeltaX * 6.0,
-                        velocityY: lastScrollDeltaY * 6.0,
+                        velocityX: lastScrollDeltaX * 3.0,
+                        velocityY: lastScrollDeltaY * 3.0,
                         at: point
                     )
                 }
@@ -1030,14 +1239,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         momentumVelocityX = velocityX
         momentumVelocityY = velocityY
         lastMomentumPosition = position
-        momentumTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
+        // 8ms tick (~120Hz): the old 16ms tick meant momentum scrolling could
+        // only ever update the screen at 60fps regardless of the stream rate.
+        momentumTimer = Timer.scheduledTimer(withTimeInterval: 0.008, repeats: true) { [weak self] _ in
             self?.momentumTick()
         }
     }
 
     private func momentumTick() {
-        let decay: CGFloat = 0.92
-        let minVelocity: CGFloat = 0.5
+        // sqrt(0.92) — same decay per unit time at the doubled (8ms) tick rate.
+        let decay: CGFloat = 0.96
+        let minVelocity: CGFloat = 0.25
 
         if abs(momentumVelocityX) < minVelocity && abs(momentumVelocityY) < minVelocity {
             stopMomentumScroll()
@@ -1057,6 +1269,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+
         // Stop momentum scrolling
         stopMomentumScroll()
 

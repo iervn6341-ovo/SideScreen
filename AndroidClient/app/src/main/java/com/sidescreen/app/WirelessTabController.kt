@@ -4,7 +4,10 @@ import android.app.Activity
 import android.content.Intent
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.TextView
+import android.widget.Toast
+import com.google.android.material.textfield.TextInputLayout
 
 /**
  * Five-state UI machine for the Wireless tab on Android.
@@ -33,6 +36,7 @@ class WirelessTabController(
         val pairedIdle: View,
         val repair: View,
         val permDenied: View,
+        val manualConnection: View,
         val scanButton: Button,
         val rescanButton: Button,
         val disconnectButton: Button,
@@ -40,6 +44,12 @@ class WirelessTabController(
         val reconnectButton: Button,
         val idleForgetButton: Button,
         val openSettingsButton: Button,
+        val manualConnectButton: Button,
+        val manualHostLayout: TextInputLayout,
+        val manualPortLayout: TextInputLayout,
+        val manualHostInput: EditText,
+        val manualPortInput: EditText,
+        val manualConnectionHint: TextView,
         val connectedMacName: TextView,
         val connectedMacIp: TextView,
         val connectingLabel: TextView,
@@ -53,6 +63,7 @@ class WirelessTabController(
     enum class State { FIRST_TIME, CONNECTING, CONNECTED, PAIRED_IDLE, REPAIR_NEEDED, PERM_DENIED }
 
     private var state: State = State.FIRST_TIME
+    private var pendingManualEndpoint: WirelessEndpoint.Parsed? = null
 
     fun bind() {
         views.scanButton.setOnClickListener { triggerScan() }
@@ -75,6 +86,7 @@ class WirelessTabController(
             showConnecting("Reconnecting to ${entry.macName}", "${entry.host}:${entry.port}")
             attemptAutoConnect(entry)
         }
+        views.manualConnectButton.setOnClickListener { connectManually() }
     }
 
     /**
@@ -105,6 +117,13 @@ class WirelessTabController(
         views.pairedIdle.visibility = if (next == State.PAIRED_IDLE) View.VISIBLE else View.GONE
         views.repair.visibility = if (next == State.REPAIR_NEEDED) View.VISIBLE else View.GONE
         views.permDenied.visibility = if (next == State.PERM_DENIED) View.VISIBLE else View.GONE
+        views.manualConnection.visibility =
+            if (next in setOf(State.FIRST_TIME, State.PAIRED_IDLE, State.REPAIR_NEEDED, State.PERM_DENIED)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        refreshManualConnection()
     }
 
     /**
@@ -116,24 +135,27 @@ class WirelessTabController(
      * confusing because it could run silently while the user toggled tabs.
      */
     fun show() {
+        val entry = storage.load()
         when {
-            cameraPerm.isPermanentlyDenied() -> transition(State.PERM_DENIED)
-            storage.load() == null -> transition(State.FIRST_TIME)
-            else -> {
-                val entry = storage.load()!!
+            entry != null -> {
                 views.idleMacName.text = entry.macName
                 views.idleMacIp.text = "${entry.host}:${entry.port}"
                 transition(State.PAIRED_IDLE)
             }
+            cameraPerm.isPermanentlyDenied() -> transition(State.PERM_DENIED)
+            else -> transition(State.FIRST_TIME)
         }
     }
 
     fun onScanResult(url: String) {
         val parsed = PairingURL.parse(url) ?: return
+        val endpoint = pendingManualEndpoint ?: WirelessEndpoint.Parsed(parsed.host, parsed.port)
+        pendingManualEndpoint = null
         val deviceName = (android.os.Build.MODEL ?: "Android").take(64)
-        storage.save(PairedHostStorage.Entry(parsed.host, parsed.port, parsed.token, parsed.macName))
-        showConnecting("Connecting to ${parsed.macName}", "${parsed.host}:${parsed.port}")
-        onConnectRequested(parsed.host, parsed.port, parsed.token, deviceName, parsed.macName)
+        storage.save(PairedHostStorage.Entry(endpoint.host, endpoint.port, parsed.token, parsed.macName))
+        populateManualEndpoint(endpoint.host, endpoint.port)
+        showConnecting("Connecting to ${parsed.macName}", "${endpoint.host}:${endpoint.port}")
+        onConnectRequested(endpoint.host, endpoint.port, parsed.token, deviceName, parsed.macName)
     }
 
     fun onConnectError(error: StreamClient.WirelessConnectError) {
@@ -153,6 +175,11 @@ class WirelessTabController(
                 transition(State.REPAIR_NEEDED)
             }
             is StreamClient.WirelessConnectError.TokenRejected -> {
+                Toast.makeText(
+                    activity,
+                    "Pairing token missing or rejected. Scan the Mac QR code once to reconnect.",
+                    Toast.LENGTH_LONG,
+                ).show()
                 views.repairTitle.text = "⚠ Re-pair required"
                 views.repairMessage.text =
                     if (cached != null) {
@@ -199,6 +226,11 @@ class WirelessTabController(
         // else: stay in current state; user can tap Scan again to re-prompt.
     }
 
+    fun onScanCancelled() {
+        pendingManualEndpoint = null
+        refreshManualConnection()
+    }
+
     private fun triggerScan() {
         if (cameraPerm.isPermanentlyDenied()) {
             transition(State.PERM_DENIED)
@@ -221,8 +253,77 @@ class WirelessTabController(
         onConnectRequested(entry.host, entry.port, entry.token, deviceName, entry.macName)
     }
 
+    private fun refreshManualConnection() {
+        val entry = storage.load()
+        if (entry != null) {
+            if (views.manualHostInput.text.isNullOrBlank()) {
+                populateManualEndpoint(entry.host, entry.port)
+            }
+            views.manualConnectionHint.text =
+                "Uses the secure pairing saved for ${entry.macName}. The address is remembered after connecting."
+        } else {
+            if (views.manualPortInput.text.isNullOrBlank()) {
+                views.manualPortInput.setText(DEFAULT_WIRELESS_PORT.toString())
+            }
+            views.manualConnectionHint.text =
+                "Enter the Mac address and tap Connect. The first connection will ask you to scan the QR once for its secure token."
+        }
+        // Never leave a visible primary action disabled without an actionable
+        // explanation. A first-time tap validates the endpoint, then launches
+        // the one-time secure pairing flow automatically.
+        views.manualConnectButton.isEnabled = true
+    }
+
+    private fun populateManualEndpoint(
+        host: String,
+        port: Int,
+    ) {
+        views.manualHostInput.setText(host)
+        views.manualPortInput.setText(port.toString())
+    }
+
+    private fun connectManually() {
+        views.manualHostLayout.error = null
+        views.manualPortLayout.error = null
+
+        val endpoint = WirelessEndpoint.parse(
+            views.manualHostInput.text?.toString().orEmpty(),
+            views.manualPortInput.text?.toString().orEmpty(),
+        )
+        if (endpoint == null) {
+            val fallbackPort = storage.load()?.port ?: DEFAULT_WIRELESS_PORT
+            val hostValid =
+                WirelessEndpoint.parse(
+                    views.manualHostInput.text?.toString().orEmpty(),
+                    fallbackPort.toString(),
+                ) != null
+            if (!hostValid) views.manualHostLayout.error = "Enter a valid IP address or hostname"
+            if (views.manualPortInput.text?.toString()?.trim()?.toIntOrNull() !in 1..65535) {
+                views.manualPortLayout.error = "Port must be 1–65535"
+            }
+            return
+        }
+
+        val entry = storage.load()
+        if (entry == null) {
+            pendingManualEndpoint = endpoint
+            views.manualConnectionHint.text =
+                "Scan the Mac QR once to authorize this address. Future connections will not need the camera."
+            Toast.makeText(activity, "One-time secure pairing required", Toast.LENGTH_LONG).show()
+            triggerScan()
+            return
+        }
+
+        val updated = entry.copy(host = endpoint.host, port = endpoint.port)
+        storage.save(updated)
+        views.idleMacIp.text = "${updated.host}:${updated.port}"
+        showConnecting("Connecting to ${updated.macName}", "${updated.host}:${updated.port}")
+        attemptAutoConnect(updated)
+    }
+
     companion object {
         const val REQ_SCAN = 1001
         const val REQ_CAMERA = 1002
+        private const val DEFAULT_WIRELESS_PORT = 8888
     }
 }

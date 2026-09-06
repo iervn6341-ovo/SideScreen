@@ -36,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 
@@ -50,9 +51,13 @@ class MainActivity : AppCompatActivity() {
     private var currentSurfaceHolder: SurfaceHolder? = null
     private var displayWidth = 0 // 0 = no config received yet
     private var displayHeight = 0 // 0 = no config received yet
+    private var hostTargetFps = 0 // 0 = old host / not announced; >0 = host's configured refresh rate
     private var displayRotation = 0 // 0, 90, 180, 270 degrees
     private var wakeLock: PowerManager.WakeLock? = null
     private var pingJob: kotlinx.coroutines.Job? = null
+    private val monitorUpdateLock = Any()
+    private var lastStatsUiUpdateNs = 0L
+    private var lastLatencyUiUpdateNs = 0L
 
     // For dragging stats overlay
     private var isDraggingOverlay = false
@@ -90,6 +95,7 @@ class MainActivity : AppCompatActivity() {
 
         // Apply fullscreen mode immediately
         enableFullscreenMode()
+        preferHighestDisplayRefreshRate()
 
         // Enable performance mode for gaming (after binding is initialized)
         enablePerformanceMode()
@@ -149,6 +155,7 @@ class MainActivity : AppCompatActivity() {
                         pairedIdle = binding.wirelessPairedIdle,
                         repair = binding.wirelessTokenMismatch,
                         permDenied = binding.wirelessPermDenied,
+                        manualConnection = binding.wirelessManualConnection,
                         scanButton = binding.wirelessScanButton,
                         rescanButton = binding.wirelessRescanButton,
                         disconnectButton = binding.wirelessDisconnectButton,
@@ -156,6 +163,12 @@ class MainActivity : AppCompatActivity() {
                         reconnectButton = binding.wirelessReconnectButton,
                         idleForgetButton = binding.wirelessIdleForgetButton,
                         openSettingsButton = binding.wirelessOpenSettingsButton,
+                        manualConnectButton = binding.wirelessManualConnectButton,
+                        manualHostLayout = binding.wirelessManualHostLayout,
+                        manualPortLayout = binding.wirelessManualPortLayout,
+                        manualHostInput = binding.wirelessManualHostInput,
+                        manualPortInput = binding.wirelessManualPortInput,
+                        manualConnectionHint = binding.wirelessManualConnectionHint,
                         connectedMacName = binding.connectedMacName,
                         connectedMacIp = binding.connectedMacIp,
                         connectingLabel = binding.connectingLabel,
@@ -184,9 +197,13 @@ class MainActivity : AppCompatActivity() {
         data: android.content.Intent?,
     ) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == WirelessTabController.REQ_SCAN && resultCode == RESULT_OK) {
-            val url = data?.getStringExtra(QRScannerActivity.EXTRA_URL) ?: return
-            wirelessController.onScanResult(url)
+        if (requestCode == WirelessTabController.REQ_SCAN) {
+            if (resultCode == RESULT_OK) {
+                val url = data?.getStringExtra(QRScannerActivity.EXTRA_URL) ?: return
+                wirelessController.onScanResult(url)
+            } else {
+                wirelessController.onScanCancelled()
+            }
         }
     }
 
@@ -228,6 +245,56 @@ class MainActivity : AppCompatActivity() {
             log("🎮 Performance mode ENABLED (balanced)")
         } catch (e: Exception) {
             log("⚠️ Performance mode failed: ${e.message}")
+        }
+    }
+
+    private fun preferHighestDisplayRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+
+        try {
+            val displayObj =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    display
+                } else {
+                    @Suppress("DEPRECATION")
+                    windowManager.defaultDisplay
+                } ?: return
+
+            // When the host announced its configured fps, target the panel
+            // mode closest to it (preferring >= target so we never undershoot
+            // the stream rate). Matching the stream cadence avoids the judder
+            // and extra buffering of rendering a 60fps stream on a 144Hz mode
+            // or vice versa. Old hosts (hostTargetFps == 0): keep max mode.
+            val target = hostTargetFps
+            val bestMode =
+                if (target > 0) {
+                    displayObj.supportedModes.minWithOrNull(
+                        compareBy(
+                            { if (it.refreshRate >= target - 0.5f) 0 else 1 }, // prefer modes >= target
+                            { kotlin.math.abs(it.refreshRate - target) }, // then closest
+                            { -(it.physicalWidth * it.physicalHeight) }, // then highest res
+                        ),
+                    )
+                } else {
+                    displayObj.supportedModes.maxWithOrNull(
+                        compareBy(
+                            { it.refreshRate },
+                            { it.physicalWidth * it.physicalHeight },
+                        ),
+                    )
+                } ?: return
+
+            val attrs = window.attributes
+            attrs.preferredDisplayModeId = bestMode.modeId
+            attrs.preferredRefreshRate = bestMode.refreshRate
+            window.attributes = attrs
+
+            mainDiag(
+                "Preferred display mode: ${bestMode.physicalWidth}x${bestMode.physicalHeight} " +
+                    "@ ${bestMode.refreshRate}Hz (hostTarget=${if (target > 0) "$target" else "none"})",
+            )
+        } catch (e: Exception) {
+            mainDiag("Failed to set preferred refresh rate: ${e.message}")
         }
     }
 
@@ -314,6 +381,27 @@ class MainActivity : AppCompatActivity() {
         binding.surfaceView.setOnTouchListener { view, event ->
             handleTouch(view, event)
             true
+        }
+    }
+
+    /**
+     * Keep the decoder output buffer identical to the negotiated stream and
+     * preserve aspect ratio when SurfaceFlinger maps it onto the tablet panel.
+     * This leaves exactly one intentional presentation scale after decoding.
+     */
+    private fun configureRenderSurface(
+        width: Int,
+        height: Int,
+        onConfigured: () -> Unit,
+    ) {
+        runOnUiThread {
+            currentSurfaceHolder?.setFixedSize(width, height)
+            val params = binding.surfaceView.layoutParams as ConstraintLayout.LayoutParams
+            params.dimensionRatio = "$width:$height"
+            binding.surfaceView.layoutParams = params
+            binding.surfaceView.requestLayout()
+            mainDiag("Render surface configured: buffer=${width}x$height, ratio=${width}:$height")
+            onConfigured()
         }
     }
 
@@ -805,13 +893,24 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     MediaFormat.MIMETYPE_VIDEO_HEVC
                 }
-            videoDecoder = VideoDecoder(holder.surface, displayObj, displayWidth, displayHeight, mime)
+            videoDecoder =
+                VideoDecoder(
+                    holder.surface,
+                    displayObj,
+                    displayWidth,
+                    displayHeight,
+                    mime,
+                    targetFps = hostTargetFps,
+                )
             // Wire up buffer release callback
             videoDecoder?.onFrameDecoded = { buffer ->
                 streamClient?.releaseBuffer(buffer)
             }
             videoDecoder?.onKeyframeRequired = { force, reason ->
                 streamClient?.requestKeyframe(force = force, reason = reason)
+            }
+            videoDecoder?.onFrameStats = { fps, jitterMs ->
+                mainDiag("Rendered FPS: ${"%.1f".format(fps)}, jitter=${"%.1f".format(jitterMs)}ms")
             }
             streamClient?.requestKeyframe(force = true, reason = "decoder initialized")
             mainDiag("Decoder initialized OK ${displayWidth}x$displayHeight mime=$mime, videoDecoder=$videoDecoder")
@@ -823,6 +922,37 @@ class MainActivity : AppCompatActivity() {
                 updateStatus("Video decoder failed: ${e.message}")
             }
         }
+    }
+
+    private fun applyDisplayConfiguration(
+        width: Int,
+        height: Int,
+        rotation: Int,
+    ) {
+        mainDiag("onDisplaySize: ${width}x$height @ $rotation°")
+        warnIfAvcOnlyWithoutNegotiation()
+        displayWidth = width
+        displayHeight = height
+        displayRotation = rotation
+
+        configureRenderSurface(width, height) {
+            if (videoDecoder != null) {
+                videoDecoder?.updateResolution(width, height)
+            } else {
+                val holder = currentSurfaceHolder
+                if (holder != null && holder.surface.isValid) {
+                    mainDiag("Display config arrived, initializing decoder ${width}x$height")
+                    if (videoDecoder == null) {
+                        initializeDecoder(holder)
+                    }
+                } else {
+                    mainDiag("Display config arrived but no valid surface yet")
+                }
+            }
+            binding.resolutionText.text = "${width}x$height"
+            applyRotation(rotation)
+        }
+        log("Display: ${width}x$height @ $rotation°")
     }
 
     /**
@@ -843,9 +973,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         streamClient?.onLatencyMeasured = { rttMs ->
-            runOnUiThread {
-                binding.latencyText.text = String.format("%.1f ms", rttMs)
-            }
+            publishLatency(rttMs)
         }
 
         streamClient?.onConnectionStatus = { connected ->
@@ -865,6 +993,7 @@ class MainActivity : AppCompatActivity() {
                     startPingTimer()
                     stopChecklistUpdates()
                     enableFullscreenMode()
+                    preferHighestDisplayRefreshRate()
                     binding.settingsPanel.visibility = View.GONE
                     binding.settingsButton.visibility = View.VISIBLE
                     restoreSettingsButtonPosition()
@@ -905,39 +1034,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        streamClient?.onTargetFps = { fps ->
+            handleTargetFps(fps)
+        }
+
         streamClient?.onDisplaySize = { width, height, rotation ->
-            mainDiag("onDisplaySize: ${width}x$height @ $rotation°")
-            warnIfAvcOnlyWithoutNegotiation()
-            displayWidth = width
-            displayHeight = height
-            displayRotation = rotation
-            if (videoDecoder != null) {
-                videoDecoder?.updateResolution(width, height)
-            } else {
-                val holder = currentSurfaceHolder
-                if (holder != null && holder.surface.isValid) {
-                    mainDiag("Display config arrived, initializing decoder ${width}x$height")
-                    runOnUiThread {
-                        if (videoDecoder == null) {
-                            initializeDecoder(holder)
-                        }
-                    }
-                } else {
-                    mainDiag("Display config arrived but no valid surface yet")
-                }
-            }
-            runOnUiThread {
-                binding.resolutionText.text = "${width}x$height"
-                applyRotation(rotation)
-            }
-            log("Display: ${width}x$height @ $rotation°")
+            applyDisplayConfiguration(width, height, rotation)
         }
 
         streamClient?.onStats = { fps, mbps ->
-            runOnUiThread {
-                binding.fpsText.text = String.format("%.1f", fps)
-                binding.bitrateText.text = String.format("%.1f Mbps", mbps)
-            }
+            publishStreamStats(fps, mbps)
         }
     }
 
@@ -948,10 +1054,19 @@ class MainActivity : AppCompatActivity() {
         deviceName: String,
         macName: String,
     ) {
+        val rendererWidth = binding.surfaceView.width
+        val rendererHeight = binding.surfaceView.height
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 log("Connecting wirelessly to $host:$port...")
-                streamClient = StreamClient(host, port, applicationContext)
+                streamClient =
+                    StreamClient(
+                        host,
+                        port,
+                        applicationContext,
+                        rendererWidth,
+                        rendererHeight,
+                    )
                 setupStreamClientCallbacks()
                 streamClient?.connectWireless(token, deviceName)
                 // NOTE: onConnectSuccess is fired from the onConnectionStatus(true)
@@ -975,11 +1090,19 @@ class MainActivity : AppCompatActivity() {
         host: String,
         port: Int,
     ) {
+        val rendererWidth = binding.surfaceView.width
+        val rendererHeight = binding.surfaceView.height
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 log("Connecting to $host:$port...")
 
-                streamClient = StreamClient(host, port)
+                streamClient =
+                    StreamClient(
+                        host,
+                        port,
+                        renderWidth = rendererWidth,
+                        renderHeight = rendererHeight,
+                    )
                 streamClient?.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
                     val dec = videoDecoder
                     if (dec != null) {
@@ -1000,9 +1123,7 @@ class MainActivity : AppCompatActivity() {
 
                 // Latency measurement via ping/pong
                 streamClient?.onLatencyMeasured = { rttMs ->
-                    runOnUiThread {
-                        binding.latencyText.text = String.format("%.1f ms", rttMs)
-                    }
+                    publishLatency(rttMs)
                 }
 
                 streamClient?.onConnectionStatus = { connected ->
@@ -1037,6 +1158,7 @@ class MainActivity : AppCompatActivity() {
 
                             // Enter fullscreen mode when connected
                             enableFullscreenMode()
+                            preferHighestDisplayRefreshRate()
 
                             binding.settingsPanel.visibility = View.GONE
                             binding.settingsButton.visibility = View.VISIBLE
@@ -1063,45 +1185,16 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                streamClient?.onTargetFps = { fps ->
+                    handleTargetFps(fps)
+                }
+
                 streamClient?.onDisplaySize = { width, height, rotation ->
-                    mainDiag("onDisplaySize: ${width}x$height @ $rotation°")
-                    warnIfAvcOnlyWithoutNegotiation()
-                    displayWidth = width
-                    displayHeight = height
-                    displayRotation = rotation
-
-                    if (videoDecoder != null) {
-                        // Decoder already exists — update its resolution
-                        videoDecoder?.updateResolution(width, height)
-                    } else {
-                        // Decoder not yet created — create it now with correct resolution
-                        val holder = currentSurfaceHolder
-                        if (holder != null && holder.surface.isValid) {
-                            mainDiag("Display config arrived, initializing decoder ${width}x$height")
-                            runOnUiThread {
-                                // Re-check under UI thread to prevent race with surfaceChanged
-                                if (videoDecoder == null) {
-                                    initializeDecoder(holder)
-                                }
-                            }
-                        } else {
-                            mainDiag("Display config arrived but no valid surface yet")
-                        }
-                    }
-
-                    runOnUiThread {
-                        binding.resolutionText.text = "${width}x$height"
-                        // Apply rotation to SurfaceView
-                        applyRotation(rotation)
-                    }
-                    log("Display: ${width}x$height @ $rotation°")
+                    applyDisplayConfiguration(width, height, rotation)
                 }
 
                 streamClient?.onStats = { fps, mbps ->
-                    runOnUiThread {
-                        binding.fpsText.text = String.format("%.1f", fps)
-                        binding.bitrateText.text = String.format("%.1f Mbps", mbps)
-                    }
+                    publishStreamStats(fps, mbps)
                 }
 
                 streamClient?.connect()
@@ -1139,7 +1232,73 @@ class MainActivity : AppCompatActivity() {
         // Reset display config so next connect defers decoder init until config arrives
         displayWidth = 0
         displayHeight = 0
+        runOnUiThread {
+            currentSurfaceHolder?.setSizeFromLayout()
+            val params = binding.surfaceView.layoutParams as ConstraintLayout.LayoutParams
+            params.dimensionRatio = null
+            binding.surfaceView.layoutParams = params
+            binding.surfaceView.requestLayout()
+        }
         log("Disconnected")
+    }
+
+    private fun handleTargetFps(fps: Int) {
+        hostTargetFps = fps
+        restoreHighRefreshRate("host target announced")
+    }
+
+    private fun restoreHighRefreshRate(reason: String) {
+        runOnUiThread {
+            preferHighestDisplayRefreshRate()
+            binding.surfaceView.postInvalidateOnAnimation()
+            mainDiag("High refresh requested ($reason)")
+        }
+    }
+
+    private fun publishStreamStats(
+        fps: Double,
+        mbps: Double,
+    ) {
+        val nowNs = System.nanoTime()
+        val shouldPublish =
+            synchronized(monitorUpdateLock) {
+                if (lastStatsUiUpdateNs > 0L &&
+                    nowNs >= lastStatsUiUpdateNs &&
+                    nowNs - lastStatsUiUpdateNs < MONITOR_UPDATE_INTERVAL_NS
+                ) {
+                    false
+                } else {
+                    lastStatsUiUpdateNs = nowNs
+                    true
+                }
+            }
+        if (!shouldPublish) return
+
+        runOnUiThread {
+            binding.fpsText.text = String.format(Locale.US, "%.1f", fps)
+            binding.bitrateText.text = String.format(Locale.US, "%.1f Mbps", mbps)
+        }
+    }
+
+    private fun publishLatency(rttMs: Double) {
+        val nowNs = System.nanoTime()
+        val shouldPublish =
+            synchronized(monitorUpdateLock) {
+                if (lastLatencyUiUpdateNs > 0L &&
+                    nowNs >= lastLatencyUiUpdateNs &&
+                    nowNs - lastLatencyUiUpdateNs < MONITOR_UPDATE_INTERVAL_NS
+                ) {
+                    false
+                } else {
+                    lastLatencyUiUpdateNs = nowNs
+                    true
+                }
+            }
+        if (!shouldPublish) return
+
+        runOnUiThread {
+            binding.latencyText.text = String.format(Locale.US, "%.1f ms", rttMs)
+        }
     }
 
     private fun startPingTimer() {
@@ -1147,7 +1306,9 @@ class MainActivity : AppCompatActivity() {
         pingJob =
             lifecycleScope.launch(Dispatchers.IO) {
                 while (true) {
-                    kotlinx.coroutines.delay(1000) // Ping every 1 second
+                    // Four samples per second lets the host react to Wi-Fi
+                    // queue growth before it becomes visible input lag.
+                    kotlinx.coroutines.delay(250)
                     streamClient?.sendPing()
                 }
             }
@@ -1430,5 +1591,9 @@ class MainActivity : AppCompatActivity() {
                 // ignore
             }
         }
+    }
+
+    companion object {
+        private const val MONITOR_UPDATE_INTERVAL_NS = 1_000_000_000L
     }
 }

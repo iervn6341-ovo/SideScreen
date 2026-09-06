@@ -568,7 +568,7 @@ struct SettingsView: View {
                                             Image(systemName: "checkmark.circle.fill")
                                                 .foregroundColor(.green)
                                                 .font(.system(size: 10))
-                                            Text("High bitrate (1000 Mbps)")
+                                            Text("Uses your configured bitrate")
                                                 .font(.system(size: 11))
                                         }
                                         HStack(spacing: 4) {
@@ -607,47 +607,40 @@ struct SettingsView: View {
                                             .foregroundColor(.accentColor)
                                     }
 
+                                    // The set value is targeted as-is (no hidden caps).
+                                    // Reference points: WiFi carries ~30-40 usable,
+                                    // adb-over-USB ~150-250.
                                     HStack(spacing: 6) {
-                                        BitrateButton(label: "100", value: 100, currentValue: settings.bitrate, disabled: settings.gamingBoost) {
+                                        BitrateButton(label: "35", value: 35, currentValue: settings.bitrate, disabled: false) {
+                                            settings.bitrate = 35
+                                        }
+                                        BitrateButton(label: "60", value: 60, currentValue: settings.bitrate, disabled: false) {
+                                            settings.bitrate = 60
+                                        }
+                                        BitrateButton(label: "100", value: 100, currentValue: settings.bitrate, disabled: false) {
                                             settings.bitrate = 100
                                         }
-                                        BitrateButton(label: "300", value: 300, currentValue: settings.bitrate, disabled: settings.gamingBoost) {
-                                            settings.bitrate = 300
-                                        }
-                                        BitrateButton(label: "500", value: 500, currentValue: settings.bitrate, disabled: settings.gamingBoost) {
-                                            settings.bitrate = 500
-                                        }
-                                        BitrateButton(label: "1000", value: 1000, currentValue: settings.bitrate, disabled: settings.gamingBoost) {
-                                            settings.bitrate = 1000
-                                        }
-                                        BitrateButton(label: "2000", value: 2000, currentValue: settings.bitrate, disabled: settings.gamingBoost) {
-                                            settings.bitrate = 2000
+                                        BitrateButton(label: "150", value: 150, currentValue: settings.bitrate, disabled: false) {
+                                            settings.bitrate = 150
                                         }
                                     }
 
                                     HStack(spacing: 8) {
-                                        Text("20")
+                                        Text("10")
                                             .font(.system(size: 9))
                                             .foregroundColor(.secondary)
                                         Slider(value: Binding(
-                                            get: { Double(settings.bitrate) },
+                                            get: { Double(min(settings.bitrate, 300)) },
                                             set: { settings.bitrate = Int($0) }
-                                        ), in: 20...5000, step: 10)
-                                        .disabled(settings.gamingBoost)
-                                        Text("5000")
+                                        ), in: 10...300, step: 5)
+                                        Text("300")
                                             .font(.system(size: 9))
                                             .foregroundColor(.secondary)
                                     }
 
-                                    if settings.gamingBoost {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "bolt.fill")
-                                                .font(.system(size: 10))
-                                            Text("Locked at 1000 Mbps in Gaming Boost")
-                                                .font(.system(size: 10))
-                                        }
-                                        .foregroundColor(.orange)
-                                    }
+                                    Text("If lag rises, the link is saturated — lower the bitrate")
+                                        .font(.system(size: 9))
+                                        .foregroundColor(.secondary)
                                 }
 
                                 // Quality
@@ -661,6 +654,7 @@ struct SettingsView: View {
                                         Text("Low").tag("low")
                                         Text("Medium").tag("medium")
                                         Text("High").tag("high")
+                                        Text("Lossless").tag("lossless")
                                     }
                                     .pickerStyle(.segmented)
                                     .disabled(settings.gamingBoost)
@@ -673,6 +667,10 @@ struct SettingsView: View {
                                         Text("Fastest encoding, lowest latency")
                                             .font(.system(size: 10))
                                             .foregroundColor(.green)
+                                    } else if settings.quality == "lossless" {
+                                        Text("Full Retina resolution, maximum encoder quality, and a 1 Gbps VBR ceiling. Best over USB; wireless may trade latency for detail.")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.orange)
                                     }
                                 }
                             }
@@ -1178,8 +1176,8 @@ class DisplaySettings: ObservableObject {
         self.resolution = defaults.string(forKey: keyPrefix + "resolution") ?? "1920x1200"
         self.refreshRate = defaults.object(forKey: keyPrefix + "refreshRate") as? Int ?? 60  // Default: 60 — balanced for most tablets. 120 may saturate high-res panel pipelines.
         self.hiDPI = defaults.bool(forKey: keyPrefix + "hiDPI")
-        self.bitrate = defaults.object(forKey: keyPrefix + "bitrate") as? Int ?? 1000  // Default: 1000 Mbps
-        self.quality = defaults.string(forKey: keyPrefix + "quality") ?? "ultralow"  // Default: fastest encoding
+        self.bitrate = defaults.object(forKey: keyPrefix + "bitrate") as? Int ?? 60  // Default: 60 Mbps target
+        self.quality = defaults.string(forKey: keyPrefix + "quality") ?? "medium"  // Default: sharp text (HW encoder meets RealTime deadlines fine at this level)
         self.gamingBoost = defaults.bool(forKey: keyPrefix + "gamingBoost")
         // Default port 54321 (was 8888 in <=0.7.1; 8888 collides with jupyter/splunk/HP printers).
         // Existing users keep their saved value.
@@ -1238,8 +1236,15 @@ class DisplaySettings: ObservableObject {
         resolutionGroups.flatMap { $0.resolutions }
     }
 
+    /// The configured bitrate is AUTHORITATIVE — the encoder targets it
+    /// as-is, no hidden link-based caps. Rationale: whether to trade latency
+    /// against quality is the user's call, made by adjusting this setting.
+    /// If the chosen rate exceeds what the link can carry (usable WiFi is
+    /// roughly 30-40Mbps, adb-over-USB roughly 150-250Mbps), TCP queues grow
+    /// and input lag rises — the stale-frame guard and sync recovery keep the
+    /// stream alive, and the fix is for the user to lower the value here.
     var effectiveBitrate: Int {
-        return gamingBoost ? 1000 : bitrate
+        return max(bitrate, 5)
     }
 
     var effectiveQuality: String {
@@ -1265,8 +1270,8 @@ class DisplaySettings: ObservableObject {
         resolution = "1920x1200"
         refreshRate = 120  // Default: highest FPS
         hiDPI = false
-        bitrate = 1000  // Default: 1000 Mbps
-        quality = "ultralow"  // Default: fastest encoding
+        bitrate = 60  // Default: 60 Mbps target
+        quality = "medium"  // Default: sharp text
         gamingBoost = false
         port = 54321
         rotation = 0

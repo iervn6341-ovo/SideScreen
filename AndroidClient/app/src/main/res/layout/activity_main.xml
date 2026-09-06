@@ -538,6 +538,88 @@
                         android:textColor="#000000" />
                 </LinearLayout>
 
+                <!-- Manual endpoint override. QR is still required once for the pairing token. -->
+                <LinearLayout
+                    android:id="@+id/wirelessManualConnection"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="20dp"
+                    android:background="@drawable/instruction_bg"
+                    android:orientation="vertical"
+                    android:padding="16dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="6dp"
+                        android:text="Connect manually"
+                        android:textColor="#FFFFFF"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/wirelessManualConnectionHint"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="12dp"
+                        android:text="Enter the Mac address and tap Connect. The first connection will request one-time secure pairing."
+                        android:textColor="#BBBBBB"
+                        android:textSize="12sp" />
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/wirelessManualHostLayout"
+                        style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:hint="IP address or hostname"
+                        app:boxStrokeColor="#4ade80"
+                        app:hintTextColor="#BBBBBB">
+
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/wirelessManualHostInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:inputType="textUri"
+                            android:maxLines="1"
+                            android:textColor="#FFFFFF"
+                            android:textColorHint="#888888" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/wirelessManualPortLayout"
+                        style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:hint="Port"
+                        app:boxStrokeColor="#4ade80"
+                        app:hintTextColor="#BBBBBB">
+
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/wirelessManualPortInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:digits="0123456789"
+                            android:inputType="number"
+                            android:maxLength="5"
+                            android:maxLines="1"
+                            android:textColor="#FFFFFF"
+                            android:textColorHint="#888888" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wirelessManualConnectButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="56dp"
+                        android:layout_marginTop="12dp"
+                        android:text="Connect to IP"
+                        android:textColor="#000000"
+                        android:textSize="16sp"
+                        app:backgroundTint="#4ade80"
+                        app:cornerRadius="16dp" />
+                </LinearLayout>
+
                 <!-- State 3: Connected -->
                 <LinearLayout
                     android:id="@+id/wirelessConnected"

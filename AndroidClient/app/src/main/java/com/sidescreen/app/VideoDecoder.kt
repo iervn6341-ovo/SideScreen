@@ -3,13 +3,13 @@ package com.sidescreen.app
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
 import android.view.Display
 import android.view.Surface
-import java.util.concurrent.ConcurrentLinkedQueue
 
 private fun diagLog(msg: String) = DiagLog.log("VD", msg)
 
@@ -19,6 +19,7 @@ class VideoDecoder(
     initialWidth: Int = 1920,
     initialHeight: Int = 1200,
     private val mime: String = MediaFormat.MIMETYPE_VIDEO_HEVC,
+    private val targetFps: Int = 0,
 ) {
     private var decoder: MediaCodec? = null
     private var decoderThread: HandlerThread? = null
@@ -40,8 +41,21 @@ class VideoDecoder(
     private var latencyMaxNs: Long = 0
 
     private val frameTimes = ArrayDeque<Long>(120)
+    private var lastRenderedFrameTimeNs: Long? = null
 
-    private val displayRefreshRate = display?.refreshRate ?: 60f
+    // Host-announced stream rate wins: it is what the encoder actually
+    // produces, so the codec's operating rate, decoder selection, and frame
+    // budget all match reality instead of the panel's maximum. 0 = old host,
+    // fall back to the display's best mode.
+    private val displayRefreshRate =
+        if (targetFps > 0) targetFps.toFloat() else bestRefreshRate(display)
+    private val frameBudgetNs = (1_000_000_000.0 / displayRefreshRate.coerceAtLeast(60f)).toLong()
+
+    // Render-or-drop threshold: 4 frame budgets, floor 33ms. A tighter bound
+    // (3x / 25ms) was tried and reverted: tablet decoders routinely jitter
+    // past it, and the resulting drops read as stutter — worse than the few
+    // milliseconds of staleness the tighter bound saved.
+    private val maxRenderLatencyNs = (frameBudgetNs * 4).coerceIn(33_000_000L, 80_000_000L)
 
     private var currentWidth = initialWidth
     private var currentHeight = initialHeight
@@ -57,8 +71,19 @@ class VideoDecoder(
     var onFrameDecoded: ((ByteArray) -> Unit)? = null
     var onKeyframeRequired: ((force: Boolean, reason: String) -> Unit)? = null
 
-    // Available input buffer indices — fed by onInputBufferAvailable callback
-    private val availableInputBuffers = ConcurrentLinkedQueue<Int>()
+    private data class PendingInputFrame(
+        val data: ByteArray,
+        val size: Int,
+        val timestamp: Long,
+        val isKeyframe: Boolean,
+    )
+
+    // MediaCodec callbacks and the network receiver run on different threads.
+    // A three-frame ordered queue absorbs short decoder scheduling jitter
+    // without dropping a P-frame and invalidating every dependent frame.
+    private val inputQueueLock = Any()
+    private val availableInputBuffers = ArrayDeque<Int>()
+    private val pendingInputFrames = ArrayDeque<PendingInputFrame>()
 
     init {
         setupDecoder()
@@ -81,6 +106,8 @@ class VideoDecoder(
         decoderThread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
         decoderHandler = Handler(decoderThread!!.looper)
 
+        applySurfaceFrameRateHint("decoder setup")
+
         // Find a decoder that supports our resolution (prefer HW, fallback to SW)
         val decoderName = findBestDecoder(currentWidth, currentHeight)
         diagLog("setupDecoder: ${currentWidth}x$currentHeight, decoder=$decoderName")
@@ -98,7 +125,26 @@ class VideoDecoder(
                     codec: MediaCodec,
                     index: Int,
                 ) {
-                    availableInputBuffers.offer(index)
+                    if (!isRunning || decoder !== codec) return
+                    val pending =
+                        synchronized(inputQueueLock) {
+                            if (pendingInputFrames.isNotEmpty()) {
+                                pendingInputFrames.removeFirst()
+                            } else {
+                                availableInputBuffers.addLast(index)
+                                null
+                            }
+                        }
+                    if (pending != null) {
+                        queueFrame(
+                            codec,
+                            index,
+                            pending.data,
+                            pending.size,
+                            pending.timestamp,
+                            pending.isKeyframe,
+                        )
+                    }
                 }
 
                 override fun onOutputBufferAvailable(
@@ -106,6 +152,10 @@ class VideoDecoder(
                     index: Int,
                     info: MediaCodec.BufferInfo,
                 ) {
+                    if (!isRunning || decoder !== codec) {
+                        runCatching { codec.releaseOutputBuffer(index, false) }
+                        return
+                    }
                     handleOutputBuffer(codec, index, info)
                 }
 
@@ -113,9 +163,11 @@ class VideoDecoder(
                     codec: MediaCodec,
                     e: MediaCodec.CodecException,
                 ) {
+                    if (decoder !== codec) return
                     diagLog("Codec error: ${e.diagnosticInfo}")
                     Log.e(TAG, "Codec error: ${e.diagnosticInfo}", e)
                     needsKeyframe = true
+                    releasePendingInputFrames(countAsDropped = true)
                     requestKeyframe("codec error", force = true)
                 }
 
@@ -123,6 +175,7 @@ class VideoDecoder(
                     codec: MediaCodec,
                     format: MediaFormat,
                 ) {
+                    if (decoder !== codec) return
                     diagLog("Output format changed: $format")
                 }
             }
@@ -142,7 +195,6 @@ class VideoDecoder(
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, displayRefreshRate.toInt())
-            format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             codec.configure(format, surface, null, 0)
             configured = true
             diagLog("Configured with full low-latency")
@@ -152,28 +204,49 @@ class VideoDecoder(
             codec.setCallback(callback, decoderHandler)
         }
 
-        // Attempt 2: Without KEY_LOW_LATENCY
+        // Attempt 2: Keep the operating-rate hint even when this decoder
+        // doesn't expose the optional low-latency key.
         if (!configured) {
             try {
-                val basicFormat =
+                val operatingRateFormat =
                     MediaFormat.createVideoFormat(
                         mime,
                         currentWidth,
                         currentHeight,
                     )
-                basicFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                basicFormat.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                codec.configure(basicFormat, surface, null, 0)
+                operatingRateFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                operatingRateFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, displayRefreshRate.toInt())
+                codec.configure(operatingRateFormat, surface, null, 0)
                 configured = true
-                diagLog("Configured with basic format")
+                diagLog("Configured with operating-rate hint")
             } catch (e: Exception) {
-                diagLog("Basic config failed: ${e.message}")
+                diagLog("Operating-rate config failed: ${e.message}")
                 codec.reset()
                 codec.setCallback(callback, decoderHandler)
             }
         }
 
-        // Attempt 3: Minimal config (just resolution)
+        // Attempt 3: Retain real-time priority if operating rate is rejected.
+        if (!configured) {
+            try {
+                val priorityFormat =
+                    MediaFormat.createVideoFormat(
+                        mime,
+                        currentWidth,
+                        currentHeight,
+                    )
+                priorityFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                codec.configure(priorityFormat, surface, null, 0)
+                configured = true
+                diagLog("Configured with real-time priority")
+            } catch (e: Exception) {
+                diagLog("Priority config failed: ${e.message}")
+                codec.reset()
+                codec.setCallback(callback, decoderHandler)
+            }
+        }
+
+        // Attempt 4: Minimal config (just resolution)
         if (!configured) {
             try {
                 val minimalFormat =
@@ -197,13 +270,25 @@ class VideoDecoder(
 
         codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
         needsKeyframe = true
+        decoder = codec
         isRunning = true
         codec.start()
-        decoder = codec
         diagLog(
             "Decoder started: ${currentWidth}x$currentHeight @ ${displayRefreshRate}Hz, " +
+                "maxRenderLatency=${maxRenderLatencyNs / 1_000_000}ms, " +
                 "surface=$surface, valid=${surface.isValid}",
         )
+    }
+
+    private fun bestRefreshRate(display: Display?): Float {
+        var rate = display?.refreshRate ?: 60f
+        if (display != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val bestModeRate = display.supportedModes.maxOfOrNull { it.refreshRate }
+            if (bestModeRate != null && bestModeRate > rate) {
+                rate = bestModeRate
+            }
+        }
+        return rate.coerceAtLeast(60f)
     }
 
     /**
@@ -308,9 +393,11 @@ class VideoDecoder(
             )
         }
         if (inputFrameCount % 60L == 0L) {
+            val (availableBuffers, pendingFrames) = inputBufferCounts()
             diagLog(
                 "Decode stats: input=$inputFrameCount, output=$outputFrameCount, " +
-                    "dropped=$droppedFrames, availBufs=${availableInputBuffers.size}",
+                    "dropped=$droppedFrames, availBufs=$availableBuffers, " +
+                    "pending=$pendingFrames",
             )
         }
 
@@ -331,26 +418,68 @@ class VideoDecoder(
             return
         }
 
-        // Direct feed: grab an available input buffer and queue immediately.
-        val index = availableInputBuffers.poll()
-        if (index == null) {
-            // Decoder input pool exhausted (typically a WiFi burst saturating
-            // MediaCodec). Do NOT pause the pipeline — keep feeding so the
-            // cursor tracks live. Reference state diverges briefly (cursor
-            // trail visible), but a force-keyframe request bypasses every
-            // layer's throttle and rebuilds the reference within ~100-200 ms,
-            // which feels better than a 1-2 s freeze waiting on the next
-            // throttled request to land.
-            droppedFrames++
-            if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
-                diagLog("Dropping frame (no input buffer, dropped=$droppedFrames)")
+        submitOrQueueFrame(
+            codec,
+            PendingInputFrame(frameData, frameSize, frameTimestamp, isKeyframe),
+        )
+    }
+
+    private fun submitOrQueueFrame(
+        codec: MediaCodec,
+        frame: PendingInputFrame,
+    ) {
+        var ready: Pair<Int, PendingInputFrame>? = null
+        var releasedFrames: List<PendingInputFrame> = emptyList()
+        var overflowed = false
+
+        synchronized(inputQueueLock) {
+            pendingInputFrames.addLast(frame)
+
+            if (pendingInputFrames.size > MAX_PENDING_INPUT_FRAMES) {
+                if (frame.isKeyframe) {
+                    val keep = pendingInputFrames.removeLast()
+                    releasedFrames = pendingInputFrames.toList()
+                    pendingInputFrames.clear()
+                    pendingInputFrames.addLast(keep)
+                } else {
+                    releasedFrames = pendingInputFrames.toList()
+                    pendingInputFrames.clear()
+                    overflowed = true
+                }
             }
-            requestKeyframe("no input buffer", force = true)
-            onFrameDecoded?.invoke(frameData)
+
+            if (!overflowed && availableInputBuffers.isNotEmpty() && pendingInputFrames.isNotEmpty()) {
+                ready = availableInputBuffers.removeFirst() to pendingInputFrames.removeFirst()
+            }
+        }
+
+        releasedFrames.forEach { onFrameDecoded?.invoke(it.data) }
+        if (releasedFrames.isNotEmpty()) {
+            droppedFrames += releasedFrames.size
+        }
+
+        if (overflowed) {
+            needsKeyframe = true
+            if (droppedFrames <= 3L || droppedFrames % 60L == 0L) {
+                diagLog(
+                    "Dropping decoder input queue after ${MAX_PENDING_INPUT_FRAMES + 1} pending frames " +
+                        "(dropped=$droppedFrames)",
+                )
+            }
+            requestKeyframe("decoder input queue overflow", force = true)
             return
         }
 
-        queueFrame(codec, index, frameData, frameSize, frameTimestamp, isKeyframe)
+        ready?.let { (index, pending) ->
+            queueFrame(
+                codec,
+                index,
+                pending.data,
+                pending.size,
+                pending.timestamp,
+                pending.isKeyframe,
+            )
+        }
     }
 
     private fun queueFrame(
@@ -361,6 +490,10 @@ class VideoDecoder(
         frameTimestamp: Long,
         isKeyframe: Boolean,
     ) {
+        if (!isRunning || decoder !== codec) {
+            onFrameDecoded?.invoke(frameData)
+            return
+        }
         try {
             val inputBuffer =
                 codec.getInputBuffer(index)
@@ -373,6 +506,7 @@ class VideoDecoder(
             }
         } catch (e: Exception) {
             needsKeyframe = true
+            releasePendingInputFrames(countAsDropped = true)
             requestKeyframe("queue input failed")
             Log.e(TAG, "decode direct feed error", e)
         } finally {
@@ -441,11 +575,11 @@ class VideoDecoder(
             if (outputFrameCount % 60L == 0L) {
                 val avgMs = if (latencySamples > 0) latencySumNs / latencySamples / 1_000_000.0 else 0.0
                 val maxMs = latencyMaxNs / 1_000_000.0
-                val inBufs = availableInputBuffers.size
+                val (inBufs, pendingFrames) = inputBufferCounts()
                 diagLog(
                     "Output #$outputFrameCount: decoder latency avg=${"%.1f".format(avgMs)}ms " +
                         "max=${"%.1f".format(maxMs)}ms over $latencySamples samples, " +
-                        "input bufs avail=$inBufs, dropped=$droppedFrames",
+                        "input bufs avail=$inBufs, pending=$pendingFrames, dropped=$droppedFrames",
                 )
                 latencySumNs = 0
                 latencySamples = 0
@@ -455,7 +589,7 @@ class VideoDecoder(
             val shouldRender =
                 outputFrameCount == 1L ||
                     !hasValidLatency ||
-                    latencyNs <= MAX_RENDER_LATENCY_NS
+                    latencyNs <= maxRenderLatencyNs
 
             if (!shouldRender) {
                 droppedFrames++
@@ -484,6 +618,10 @@ class VideoDecoder(
     }
 
     private fun trackFrameTiming(timestamp: Long) {
+        if (lastRenderedFrameTimeNs?.let { timestamp - it >= IDLE_TIMING_RESET_NS } == true) {
+            frameTimes.clear()
+        }
+        lastRenderedFrameTimeNs = timestamp
         frameTimes.addLast(timestamp)
         if (frameTimes.size > 120) frameTimes.removeFirst()
 
@@ -511,13 +649,58 @@ class VideoDecoder(
         }
     }
 
+    private fun inputBufferCounts(): Pair<Int, Int> =
+        synchronized(inputQueueLock) {
+            availableInputBuffers.size to pendingInputFrames.size
+        }
+
+    private fun applySurfaceFrameRateHint(reason: String) {
+        if (!surface.isValid) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    displayRefreshRate,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                surface.setFrameRate(
+                    displayRefreshRate,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                )
+            }
+        }.onSuccess {
+            diagLog(
+                "Surface frame-rate hint: ${"%.0f".format(displayRefreshRate)}Hz " +
+                    "($reason)",
+            )
+        }.onFailure {
+            diagLog("Surface frame-rate hint failed ($reason): ${it.message}")
+        }
+    }
+
+    private fun releasePendingInputFrames(countAsDropped: Boolean) {
+        val buffers =
+            synchronized(inputQueueLock) {
+                val pending = pendingInputFrames.map { it.data }
+                pendingInputFrames.clear()
+                pending
+            }
+        if (countAsDropped) {
+            droppedFrames += buffers.size
+        }
+        buffers.forEach { onFrameDecoded?.invoke(it) }
+    }
+
     fun release() {
         isRunning = false
         try {
-            availableInputBuffers.clear()
-            decoder?.stop()
-            decoder?.release()
+            val oldDecoder = decoder
             decoder = null
+            synchronized(inputQueueLock) { availableInputBuffers.clear() }
+            releasePendingInputFrames(countAsDropped = false)
+            oldDecoder?.stop()
+            oldDecoder?.release()
             decoderThread?.quitSafely()
             decoderThread = null
             decoderHandler = null
@@ -527,9 +710,10 @@ class VideoDecoder(
 
     companion object {
         private const val TAG = "VideoDecoder"
-        private const val KEYFRAME_REQUEST_INTERVAL_NS = 1_000_000_000L
-        private const val FORCE_KEYFRAME_REQUEST_INTERVAL_NS = 200_000_000L
-        private const val MAX_RENDER_LATENCY_NS = 100_000_000L
+        private const val KEYFRAME_REQUEST_INTERVAL_NS = 1_500_000_000L
+        private const val FORCE_KEYFRAME_REQUEST_INTERVAL_NS = 750_000_000L
         private const val MAX_REASONABLE_LATENCY_NS = 2_000_000_000L
+        private const val IDLE_TIMING_RESET_NS = 250_000_000L
+        private const val MAX_PENDING_INPUT_FRAMES = 3
     }
 }
