@@ -1,0 +1,141 @@
+{
+  "date": "2026-10-24",
+  "host": "Apple M1 Pro",
+  "client": "Samsung SM-T970 / Android 13",
+  "pipeline": "SCK l10r sRGB -> Metal P010 BT.709 limited -> floating-point shadow restoration -> HEVC Main10 hardware -> Qualcomm hardware decoder -> TP10 UBWC Surface",
+  "hardwareDecoder": "OMX.qcom.video.decoder.hevc",
+  "decodedSurfaceFormat": "0x7fa30c09 (TP10 UBWC)",
+  "color": {
+    "standard": "BT.709",
+    "transfer": "sRGB",
+    "range": "limited",
+    "surfaceDataspace": "0x10810000",
+    "hdr": false
+  },
+  "controlledTest": {
+    "width": 1920,
+    "height": 1200,
+    "targetFps": 120,
+    "bitrateMbps": 75,
+    "shadowLift": 0.6,
+    "macIncludesGPUAndEncoder": {
+      "8": {
+        "framesSubmitted": 240,
+        "framesOutput": 240,
+        "meanMs": 10.319687681818179,
+        "p95Ms": 14.893917
+      },
+      "10": {
+        "framesSubmitted": 240,
+        "framesOutput": 240,
+        "meanMs": 11.103132927272727,
+        "p95Ms": 16.995375
+      }
+    },
+    "androidDecodeTrialsInOrder": [
+      {
+        "bitDepth": 8,
+        "sent": 239,
+        "decoded": 239,
+        "meanMs": 3.9923284931506857,
+        "p95Ms": 5.580382
+      },
+      {
+        "bitDepth": 10,
+        "sent": 239,
+        "decoded": 239,
+        "meanMs": 4.288180063926939,
+        "p95Ms": 5.375121
+      },
+      {
+        "bitDepth": 10,
+        "sent": 239,
+        "decoded": 239,
+        "meanMs": 4.558146958904107,
+        "p95Ms": 6.240026
+      },
+      {
+        "bitDepth": 8,
+        "sent": 239,
+        "decoded": 239,
+        "meanMs": 4.437526899543377,
+        "p95Ms": 5.993931
+      }
+    ]
+  },
+  "syntheticDarkGradientMAE8BitUnits": {
+    "eightBit": 0.2552471408967393,
+    "tenBit": 0.07615811173922837,
+    "reductionPercent": 70.163
+  },
+  "liveSameFrame": {
+    "timestamp": 242383819140208,
+    "width": 1920,
+    "height": 1200,
+    "format": "p010le",
+    "note": "Errors normalized to 8-bit YUV units; forced keyframe. PNG previews are 8-bit, raw comparison retains native precision.",
+    "luma": {
+      "samples": 2304000,
+      "mean_absolute_error": 0.0471005859375,
+      "maximum_error": 1.75,
+      "p99_absolute_error": 0.5,
+      "unchanged_percent": 83.23689236111112
+    },
+    "dark_luma_source_below_64": {
+      "samples": 2133416,
+      "mean_absolute_error": 0.038323046231958514,
+      "maximum_error": 1.75,
+      "p99_absolute_error": 0.5,
+      "unchanged_percent": 86.20236278344214
+    },
+    "chroma": {
+      "samples": 1152000,
+      "mean_absolute_error": 0.023560763888888888,
+      "maximum_error": 1.0,
+      "p99_absolute_error": 0.25,
+      "unchanged_percent": 91.22274305555555
+    }
+  },
+  "validation": {
+    "macTests": 21,
+    "androidTests": 30,
+    "failures": 0,
+    "main10ProtocolAndRuntimeDowngradeTest": "passed",
+    "legacy8BitClientConnectedToNewHost": "verified before Main10 test client connected",
+    "finalSmokeTests": 2,
+    "usbPassiveProbeDoesNotEvictMain10Stream": "passed",
+    "disconnectRootCause": "Concurrent original/test USB readiness probes replaced the active server connection; host now preserves active USB stream and diagnostic client skips background probes.",
+    "finalLiveStability": {
+      "observedLocalTime": "17:01:53–17:03:28 +08:00",
+      "bitDepth": 10,
+      "hardwareDecoder": "OMX.qcom.video.decoder.hevc",
+      "passiveUSBProbes": 10,
+      "allProbesReturnedDisplayConfig": true,
+      "streamSurvivedAllProbes": true,
+      "lastDecodedFrame": 2460,
+      "steadyStatePending": 0,
+      "reportedDecoderDrops": 0,
+      "recentDecoderMeanMs": "6.1–7.1",
+      "unexpectedDisconnectsDuringObservation": 0,
+      "note": "About 95 seconds of observation; not a long-duration soak test."
+    }
+  },
+  "installation": {
+    "mac": "/Applications/SideScreen.app",
+    "android": "com.sidescreen.app.tenbit",
+    "androidLabel": "Side Screen 10-bit Test",
+    "originalAndroidPreserved": true
+  },
+  "limits": [
+    "Synthetic gradient improvement is not a promise for already-compressed 8-bit videos.",
+    "Latency results are instrumented processing stages, not camera-measured photon-to-photon latency.",
+    "Live static scenes deliberately reduce idle FPS; 120fps capability is not a guarantee for arbitrary high-complexity content.",
+    "Software decoding is never selected for Main10; unsupported or failing paths downgrade to 8-bit.",
+    "Visible blocks in the supplied dark scene are already present in the pre-encoder frame at Shadow Lift 100%; Main10 does not remove existing pre-encoder artifacts."
+  ],
+  "references": [
+    "https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/pixelformat",
+    "https://developer.android.com/reference/android/media/MediaCodecInfo",
+    "https://android.googlesource.com/platform/hardware/qcom/sm7250/media/+/refs/tags/android-13.0.0_r32/mm-core/inc/OMX_QCOMExtns.h"
+  ]
+}

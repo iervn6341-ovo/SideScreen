@@ -1,0 +1,4 @@
+trial,source_frame,target_frame,camera_fps
+example-1,100,106,240
+example-2,300,308,240
+example-3,500,507,240

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'">
+<title>SideScreen × Sidecar 測試畫面</title>
+<style>
+  body{margin:0;background:#111827;color:#f8fafc;font:16px system-ui,sans-serif}
+  header{padding:16px 24px;background:#172033}h1{font-size:20px;margin:0 0 8px}
+  p{margin:8px 0;line-height:1.5;color:#cbd5e1}
+  button,select{font:inherit;padding:8px 12px;margin:4px;background:#fff;color:#111827;border:0;border-radius:5px}
+  button:focus-visible,select:focus-visible{outline:3px solid #38bdf8;outline-offset:2px}
+  #screen{display:block;width:100%;height:65vh;min-height:320px}
+  #state{font-variant-numeric:tabular-nums}footer{padding:8px 24px;font-size:14px}
+</style>
+<header>
+  <h1>SideScreen × Sidecar：離線測試畫面</h1>
+  <p>只產生測試內容，不改顯示器、串流解析度、FPS 或碼率。不要用兩個獨立瀏覽器頁面比較延遲。</p>
+  <label>情境 <select id="mode"><option value="static">靜態文字／細線</option><option value="motion">移動圖形</option><option value="scroll">捲動文字</option><option value="flash">手動閃光（攝影量測）</option></select></label>
+  <button id="restart">重新開始</button><button id="flash">切換閃光（空白鍵）</button>
+  <p id="state">初始化中</p>
+</header>
+<canvas id="screen" aria-label="靜態、移動、捲動與閃光測試圖案"></canvas>
+<footer>量延遲時：在 Mac 開啟本頁，以鏡像方式讓平板顯示同一畫面，再用同一台高速相機拍到兩塊螢幕。避免快速連續閃爍；對閃光敏感者請勿使用閃光測試。</footer>
+<script>
+'use strict';
+const canvas = document.getElementById('screen'), ctx = canvas.getContext('2d');
+const select = document.getElementById('mode'), state = document.getElementById('state');
+let origin = performance.now(), lastFlash = -Infinity, white = false, eventId = 0;
+let width = 0, height = 0, mode = 'static';
+function resize(){
+  const box = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  width = box.width; height = box.height;
+  canvas.width = Math.round(width*dpr); canvas.height = Math.round(height*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0); draw(performance.now());
+}
+function updateLabel(){
+  state.textContent = `模式 ${mode} · 閃光事件 ${eventId} · Canvas ${canvas.width}×${canvas.height} 像素（不是串流解析度）`;
+}
+function draw(now){
+  const seconds = (now-origin)/1000;
+  ctx.fillStyle = mode === 'flash' && white ? '#ffffff' : '#111827';
+  ctx.fillRect(0,0,width,height);
+  ctx.fillStyle = mode === 'flash' && white ? '#111827' : '#f8fafc';
+  if(mode === 'flash'){
+    ctx.font='bold 64px monospace';ctx.fillText(`EVENT ${eventId}`,32,height/2);
+  }else if(mode === 'motion'){
+    for(let n=0;n<12;n++){
+      ctx.fillStyle=`hsl(${n*30} 80% 60%)`;
+      const x=((seconds*180+n*90)%(width+80))-40;
+      ctx.fillRect(x,20+n*(height-60)/12,40,22);
+    }
+    ctx.fillStyle='#fff';ctx.font='24px monospace';ctx.fillText(`t=${seconds.toFixed(3)}s`,24,height-20);
+  }else{
+    const offset = mode === 'scroll' ? (seconds*90)%32 : 0;
+    ctx.font='20px monospace';
+    for(let y=0;y<height+32;y+=32){
+      ctx.fillText('SideScreen 清晰文字 ABCDEFG 0123456789 — 自訂渲染解析度保留',20,y+24-offset);
+    }
+    if(mode === 'static'){
+      for(let x=width*.72;x<width;x+=4){ctx.fillStyle='#38bdf8';ctx.fillRect(x,height*.6,1,height*.4);}
+    }
+  }
+}
+function flash(){
+  const now=performance.now();if(now-lastFlash<1000)return;
+  lastFlash=now;select.value=mode='flash';white=!white;eventId++;updateLabel();draw(now);
+}
+select.addEventListener('change',()=>{mode=select.value;origin=performance.now();updateLabel();draw(origin);});
+document.getElementById('restart').addEventListener('click',()=>{origin=performance.now();draw(origin);});
+document.getElementById('flash').addEventListener('click',flash);
+document.addEventListener('keydown',event=>{
+  if(event.code==='Space' && !event.repeat && !['BUTTON','SELECT'].includes(event.target.tagName)){
+    event.preventDefault();flash();
+  }
+});
+new ResizeObserver(()=>{resize();updateLabel();}).observe(canvas);
+function tick(now){if(mode==='motion'||mode==='scroll')draw(now);requestAnimationFrame(tick);}
+resize();updateLabel();requestAnimationFrame(tick);
+</script>
+</html>

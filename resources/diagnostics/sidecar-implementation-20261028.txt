@@ -1,0 +1,54 @@
+Sidecar 研究後的實作與建置交付（2026-10-28，Asia/Taipei）
+
+範圍
+以這個 fork 現有三端、多桌面、USB／無線與暗部處理為基礎移植修正，未整批 merge upstream，未覆蓋既有未提交工作，未安裝或切換使用者正在用的串流 App。
+
+已實作
+1. Mac 擷取 output 使用區域強參照，移除 setup 期間屬性被清除後強制解包的風險（upstream 4f1a05b）。
+2. Mac start() 改為 async throws，影像與控制 listener 都 ready 才成功；取消、埠衝突、逾時均向上傳遞並清理部分資源；EOF／失敗時先清除連線 identity，避免延遲啟動回呼把已斷線會話復活，初始輸入與啟動回呼在同一 queue 處理，套用主要及額外桌面（9a2afdf 適配版）。
+3. 同品質／同 gaming 模式只改 bitrate 時，在原 VideoToolbox session 更新；失敗才回退重建。相同編碼尺寸／方向／codec 時也跳過主流程的不必要暫停及重新傳送 display config。原有低延遲、在途幀限制與暖機機制保留。
+4. 移除 Maximum（原 Lossless）強制 1000 Mbps 的隱藏下限。保留最高品質值，遵守位元率設定，並遵守協商後的平板呈現／解碼尺寸。虛擬桌面設定與 fps 不被自動改寫。這不是真正 RGB 無損。
+5. Android 套用 display config 時同時檢查 codec／bit depth，即使尺寸相同也不沿用不相容 decoder；涵蓋沒有 codecSelected 的舊 HEVC 主機（6694688 的適配版）。
+6. Android 只選可用硬體 decoder，過濾 secure／軟體與已知失效的 Spreadtrum HEVC；加入 HEVC／H.264 能力比較及按 host fps 查詢尺寸，回報 30／60／120 fps 宣告能力（fec4414、853ed08 的適配版）。這不是持續效能測試。既有 H.264 保守尺寸上限仍保留，不宣稱已移植 upstream 的所有幾何策略。
+7. 三端加入版本化擴充封包；支援裝置安裝 UUID、解碼能力及接收統計，不重用有衝突的 11–18 編號。舊 fork 客戶端／主機維持舊流程。
+8. Android 回報 decoder 輸入至輸出耗時及待送 decoder 幀數；iOS 回報收到至解碼輸出耗時及待解碼幀數。兩者語義不同，記錄為本機處理時間，不假裝是跨裝置端到端延遲；decoded FPS 也不是實際螢幕呈現 FPS。
+9. 可選的 Auto bitrate for connected tablets，預設關閉。所有桌面共用開關，各自獨立控制：連續兩次高幀齡／排隊才降位元率，連續五次健康回饋才緩慢回升，絕不超過使用者設定。低 FPS 本身不觸發降速。只更新 bitrate，不降 fps／解析度、不重建 encoder、不以慢輪詢喚醒靜態畫面。
+10. iOS 壓縮輸入最多三個待處理工作；溢出作廢舊工作並等 sync frame，節制請求新關鍵幀，不任意丟 P 幀後繼續吃相依 P 幀。已解碼的呈現 buffer 合併為最新一張，避免主執行緒任務堆積。
+11. 裝置 profile 以穩定 UUID 保存完整 DisplayProfile（包含 ShadowLift），支援 Save profile／Restore profile。恢復需服務已停止，避免連線時更換尺寸造成其他桌面一起重啟；沒有照搬 upstream 的自動恢復行為。裝置與桌面欄位對應會保存。Android 與 iOS 均提供裝置 UUID。
+12. 顯示排列改為 session 範圍；保留建立前的主顯示器，避免虛擬桌面搶走主位置。不把未知 vendor ID 一律誤判為實體螢幕（27c51dd 的適配版）。
+13. Android CameraX 更新為 1.4.2、ML Kit barcode 為 17.3.0（e710727）。檢查最終 APK 的 64-bit ELF 與 ZIP 原生函式庫對齊。
+
+仍只完成研究／探測，未加入正式串流
+A. 4:4:4：tools/CodecProbe/main.swift 在此機器以 BGRA 測試圖、要求硬體編碼建立 HEVC Main 與 Main444 session，實際編碼並解析 HEVC SPS。Main 為 chroma_format_idc=1；Main444 為 3，兩者 UsingHardwareAcceleratedVideoEncoder=true。這證明這台 Mac 在 320×240 測試中可輸出 4:4:4；沒有證明全尺寸吞吐、所有轉換均由硬體完成、Android／iPad 端到端硬體解碼與色度保留。Main444 字串不是本機 SDK 公開的 profile 常數，因此本次不把它當正式跨平台功能。診斷工具可重跑。
+B. 四 tile：尚未加入新影像格式或多 decoder 拼接。Sidecar 私有分塊格式無法直接套到現有 Annex B 串流；沒有性能收益或跨端一致呈現驗證前，不增加這個複雜度。
+C. LLW：本次 Sidecar 是 non-LLW0／anri1；沒有足夠證據可在目前 Android 驅動上實作相同無線路徑，沒有用綁介面冒充 LLW。
+D. 專用 H.264 low-latency rate-control：沒有強制啟用要求 High profile 的新路徑，避免破壞現有 Main profile 與低階裝置相容性。既有 RealTime／無重排／有界在途設定仍保留。
+E. sleep/wake、色彩、SurfaceView、發行政策：沿用本地已存在的生命週期與色彩修正，不再疊一套 upstream 重啟流程，也不加入強制 Google Play 更新或無關 TextureView 改造。
+
+協定 v1
+- client→host type 19，無 payload，只宣告支援本 fork 擴充。舊 fork host 逐 byte 略過未知型別，client 不主動發送 payload。
+- host 看到 opt-in，啟動協商階段才回 type 20 hello。
+- type 20：單 byte type，ASCII SSX1（四 bytes），UInt16 big-endian body byte length，UTF-8 JSON，body 長度 1...4096。
+- JSON version=1；kind=hello/capabilities/telemetry，未知 kind/version 依長度略過，錯 namespace／無效長度斷線。協商有 750 ms 上限，缺回應退回舊流程。
+- capabilities 可含 deviceID、platform、decodeWidth／decodeHeight、declaredLimits；host 使用對當前 fps 查得的尺寸約束。
+- telemetry 為 decodedFps、decodeAgeMs、pending。只接受有限且合理範圍的數字，不使用跨裝置未校準時鐘相減。
+- 此相容性指本 fork 的前一版，不表示與已存在 opcode 12/18 衝突的 upstream 客戶端自動相容。
+
+驗證與交付
+建置／測試／探測記錄及最終產物存於 dist/implementation-20261028/。
+macOS：相關 45 項測試，含橫直向能力交集、原地 bitrate 更新、warm idle 後動態編碼、新協定分段、未知訊息略過、舊 USB 客戶端、Main10 fallback、啟動衝突／取消／timeout、尺寸政策與捕捉生命週期。
+Android：35 項 Gradle 單元測試及 Release APK；新增 UTF-8 長度、相鄰封包、分段讀取、錯 namespace、超長／截斷封包測試。
+iOS：iphoneos Release 編譯；沒有假裝已跑 iPad 上的實機解碼回歸。
+macOS：arm64＋x86_64 Universal，最低 macOS 13，ad-hoc 簽章、ZIP、DMG。scripts/build_review_bundle.sh 不會停止或替換正在運作的 App。
+Android：沿用專案 release 使用 debug signingConfig 的既有設定；不宣稱 Play 正式發行簽章。
+iOS：已補正為 SideScreen-ios-unsigned.ipa，內含 Payload/SideScreen.app；已逐檔比對最新真機建置內容。需要有效簽章才能安裝。前次 .app ZIP 為交付包裝疏漏，已由 IPA 取代。
+
+仍待實機確認
+雙 USB 裝置的高解析度動態、重連／旋轉、較長時間回饋策略穩定性、靜態轉動態與 Mission Control 主觀流暢度。單元測試和成功編譯不能替代這些實際測試；本輪沒有承諾已根治 Mission Control 或達到 Sidecar 的清晰度。
+
+交付修正後補充驗證：tools/IOSDecoderSmoke/run.sh 使用實際 iOS VideoDecoder 原始碼，在 macOS 將硬體編碼結果轉 Annex B 再解碼，驗證 HEVC→H.264→HEVC 相同 320×240 尺寸的切換均有畫面輸出。這是主機整合測試，不是 iPad 實機測試，不能宣稱高解析度、超載恢復與長時間串流均已通過。
+
+2026-10-29 建置內容更正（重要）：
+先前 dist/implementation-20261028 的 macOS app/ZIP/DMG 取到了舊 .build 路徑的執行檔，未包含目前多桌面、折疊卡片及新版實作。先前對 macOS 新版已交付的判定撤回；先前測試結果不能證明該交付檔包含已測程式碼。
+已修正主要建置腳本的實際輸出路徑解析，重新產出 dist/build-audit-20261029/ 三端交付檔。新的 macOS 兩架構均有新版功能符號。Android 強制重編後 907 個程式碼/資源/native 項目與舊 APK 相同；iOS 全新 DerivedData 重編後所有 file-backed Mach-O sections 與舊 IPA 相同，未發現兩者同樣的舊版取檔錯誤。
+完整證據、限制與使用方式見 dist/build-audit-20261029/README.txt 及 verification.txt。

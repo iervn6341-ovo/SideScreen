@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SideScreen 灰階檢查</title>
+<style>
+body { margin: 32px; background: #777; color: white; font: 18px system-ui; }
+h1 { font-size: 28px; }
+p { max-width: 900px; line-height: 1.6; }
+.row { display: flex; margin-bottom: 28px; }
+.tile { flex: 1; min-width: 0; }
+.patch { height: 140px; }
+.label { text-align: center; padding: 10px 0; background: #555; }
+.ramp { height: 120px; background: linear-gradient(to right, #000, #fff); }
+</style>
+<h1>SideScreen 灰階檢查</h1>
+<p>在 Mac 瀏覽器開啟本頁並移到傳輸中的桌面。固定平板亮度，分別使用 HEVC 與 H.264 觀察。暗部與亮部應逐格變化；若多格完全合併成黑色或白色，記下可分辨的第一格與最後一格。最接近兩端的色階也會受面板及環境光影響。</p>
+<h2>暗部（RGB 0–48）</h2><div class="row" id="dark"></div>
+<h2>亮部（RGB 207–255）</h2><div class="row" id="light"></div>
+<h2>連續灰階</h2><div class="ramp"></div>
+<p>這是 SDR 檢查圖，不是 HDR 測試。也可在平板本機瀏覽器開啟同一檔案作比較，協助分辨串流與面板設定的影響。</p>
+<script>
+for (const [id, values] of [['dark',[0,4,8,12,16,24,32,48]],['light',[207,223,231,239,243,247,251,255]]]) {
+ for (const value of values) {
+  const tile = document.createElement('div'); tile.className = 'tile';
+  const patch = document.createElement('div'); patch.className = 'patch';
+  patch.style.backgroundColor = `rgb(${value},${value},${value})`;
+  const label = document.createElement('div'); label.className = 'label'; label.textContent = value;
+  tile.append(patch,label); document.getElementById(id).append(tile);
+ }
+}
+</script>
+</html>
