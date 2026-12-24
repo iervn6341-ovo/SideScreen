@@ -54,9 +54,14 @@ struct GestureThresholds {
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
+    private var lifecycleTask: Task<Void, Never>?
     var streamingServer: StreamingServer?
     var screenCapture: ScreenCapture?
     var virtualDisplayManager: VirtualDisplayManager?
+    private var additionalSessions: [AdditionalDisplaySession] = []
+    private var observedAdditionalModes: [ConnectionMode] = []
+    private var observedAdditionalProfiles: [DisplayProfile] = []
+    private var additionalProfileUpdateTasks: [Int: Task<Void, Never>] = [:]
     var settings = DisplaySettings()
     var settingsWindow: SettingsWindowController?
     var statusItem: NSStatusItem?
@@ -65,6 +70,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Used to roll its `lastConnected` timestamp forward every status refresh tick so the UI
     /// shows "just now" while connected and freezes at the disconnect moment afterward.
     private var currentWirelessDevice: String?
+    private var additionalWirelessDevices: [Int: String] = [:]
     private var cancellables = Set<AnyCancellable>()
     private var permissionCheckTimer: Timer?
     private var statusRefreshTimer: Timer?
@@ -75,6 +81,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeRefreshRate = 60
     private var negotiatedClientRenderSize: StreamResolutionPolicy.Size?
     private var negotiatedCodec: StreamCodec = .hevc
+    private lazy var bleDiscoveryAdvertiser = BLEDiscoveryAdvertiser()
+    private let lanServiceAdvertiser = LANServiceAdvertiser()
+    /// iPad peer-to-peer (AWDL) diagnostic; idle until an iPad asks for it.
+    private let p2pProbe = P2PProbeResponder()
+    private let disconnectNotifier = DisconnectNotifier()
 
     private func streamingEncodeSize(
         logicalWidth: Int,
@@ -125,6 +136,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let frameRate = activeRefreshRate
         let rotation = settings.rotation
         let server = streamingServer
+        let current = capture.encodeSize(for: codec)
+        if capture.codec == codec, current.width == size.width, current.height == size.height,
+           server?.hasDisplaySize(width: size.width, height: size.height, rotation: rotation) == true {
+            capture.updateEncoderSettings(bitrateMbps: bitrate, quality: quality, gamingBoost: gamingBoost)
+            return
+        }
         let pausedActiveStream = server?.beginStreamReconfiguration() ?? false
 
         Task { [weak capture] in
@@ -142,7 +159,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 server?.updateDisplaySize(
                     width: size.width,
                     height: size.height,
-                    rotation: rotation
+                    rotation: rotation,
+                    bitDepth: capture.bitDepth
                 )
             } catch {
                 debugLog("Profile-driven stream reconfiguration failed: \(error)")
@@ -190,6 +208,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Setup settings observers
         setupSettingsObservers()
+        PairingCodeRegistry.shared.portsChanged = { [weak self] in self?.refreshWirelessDiscovery() }
+        NotificationCenter.default.publisher(for: WirelessAuth.tokenResetNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                // The QR, listener authorization and public discovery identity
+                // must change together when pairing is reset.
+                Task { @MainActor [weak self] in
+                    self?.restartServer(reason: "Wireless pairing token reset")
+                }
+            }
+            .store(in: &cancellables)
 
         // Check permissions
         Task {
@@ -227,7 +256,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 await self.checkPermissions()
                 if self.settings.hasScreenRecordingPermission {
-                    await self.startServer()
+                    self.runLifecycle { await self.startServer() }
                 } else {
                     debugLog("Auto-start skipped: Screen Recording permission not granted")
                 }
@@ -237,18 +266,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func workspaceWillSleep(_ notification: Notification) {
         screenCapture?.prepareForSystemSleep()
+        additionalSessions.forEach { $0.capture?.prepareForSystemSleep() }
     }
 
     @objc private func workspaceScreensDidSleep(_ notification: Notification) {
         screenCapture?.prepareForSystemSleep()
+        additionalSessions.forEach { $0.capture?.prepareForSystemSleep() }
     }
 
     @objc private func workspaceDidWake(_ notification: Notification) {
         screenCapture?.resumeAfterSystemWake()
+        additionalSessions.forEach { $0.capture?.resumeAfterSystemWake() }
     }
 
     @objc private func workspaceScreensDidWake(_ notification: Notification) {
         screenCapture?.resumeAfterSystemWake()
+        additionalSessions.forEach { $0.capture?.resumeAfterSystemWake() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -274,11 +307,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if streamingActive, let name = currentWirelessDevice {
             pairedDeviceStore.upsert(name: name, lastConnected: Date())
         }
+        if streamingActive {
+            for name in additionalWirelessDevices.values {
+                pairedDeviceStore.upsert(name: name, lastConnected: Date())
+            }
+        }
         if streamingActive && statusTickCount % 5 != 0 {
             return
         }
 
-        settings.adbInstalled = StatusDetector.adbInstalled()
         settings.wifiConnected = StatusDetector.wifiReachable()
         settings.listeningAddress = LANAddressResolver.primaryIPv4()
 
@@ -291,19 +328,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             pairedDeviceStore.upsert(name: name, lastConnected: Date())
         }
 
-        let port = Int(settings.port)
+        // Wireless streaming does not use ADB. Starting its daemon merely to
+        // populate hidden USB status can trigger unrelated macOS file prompts.
+        let usbPorts = settings.usbPorts()
+        guard !usbPorts.isEmpty else { return }
         Task.detached { [weak self] in
-            let devices = StatusDetector.usbDevices()
-            let reverseOK = StatusDetector.adbReverseConfigured(port: port)
-            let controlPort = port >= Int(UInt16.max) ? port : port + 1
-            let controlReverseOK = controlPort == port || StatusDetector.adbReverseConfigured(port: controlPort)
+            let status = StatusDetector.usbStatus(ports: usbPorts)
             await MainActor.run { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.settings.usbPorts() == usbPorts else { return }
                 
-                let isConnected = !devices.isEmpty
+                let isConnected = !status.devices.isEmpty
+                self.settings.adbInstalled = status.serverAvailable
 
                 self.settings.usbDeviceConnected = isConnected
-                self.settings.adbReverseConfigured = reverseOK && controlReverseOK
+                self.settings.adbReverseConfigured = status.reverseConfigured
+                self.settings.adbReverseConfiguredPorts = status.reverseConfiguredPorts
 
                 // Self-healing USB bridge (level-triggered, not edge-triggered):
                 // whenever we are in USB mode with the server running and a
@@ -311,10 +350,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // Covers replug, adb-server restart, etc. The server lifecycle
                 // is NOT tied to device events — it stays up and the tablet
                 // reconnects via its own connect button.
-                if self.settings.connectionMode == .usb
-                    && isConnected
-                    && self.settings.isRunning
-                    && !(reverseOK && controlReverseOK) {
+                if self.settings.isRunning
+                    && (!status.serverAvailable || (isConnected && !status.reverseConfigured)) {
                     debugLog("🔌 USB bridge missing while running — (re)establishing adb reverse")
                     Task { await self.setupADBReverse() }
                 }
@@ -333,6 +370,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if mode == .wireless {
             // Generate token if missing; the QR will reflect it.
             _ = WirelessAuth.loadOrCreate()
+            await removeADBReverse(for: 0)
         }
         if wasRunning {
             await startServer()
@@ -347,13 +385,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func setupSettingsObservers() {
+        observedAdditionalModes = settings.additionalConnectionModes
+        observedAdditionalProfiles = settings.additionalProfiles
         // Observer cho gaming boost changes
         settings.$gamingBoost
             .dropFirst() // Skip initial value
             .sink { [weak self] gamingBoost in
                 guard let self = self, self.settings.isRunning else { return }
                 print("🎮 Gaming Boost \(gamingBoost ? "ENABLED" : "DISABLED")")
-                self.applyCurrentProfileToActiveStream()
+                if self.settings.refreshRate != 120 {
+                    Task { @MainActor in
+                        self.restartServer(reason: "Gaming Boost changed")
+                    }
+                } else {
+                    self.applyCurrentProfileToActiveStream()
+                }
             }
             .store(in: &cancellables)
 
@@ -371,13 +417,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        // Observer cho rotation changes - send to connected client immediately
+        // Geometry changes rebuild the affected virtual display.
         settings.$rotation
             .dropFirst()
+            .removeDuplicates()
             .sink { [weak self] rotation in
-                guard let self = self, self.settings.isRunning else { return }
-                print("🔄 Rotation changed to \(rotation)°")
-                self.streamingServer?.updateRotation(rotation)
+                guard let self else { return }
+                Task { @MainActor in
+                    self.restartServer(reason: "Display 1 rotated to \(rotation)°")
+                }
+            }
+            .store(in: &cancellables)
+
+        settings.$refreshRate.dropFirst().removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    self.restartServer(reason: "Display 1 geometry changed")
+                }
+            }
+            .store(in: &cancellables)
+        settings.$hiDPI.dropFirst().removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    self.restartServer(reason: "Display 1 geometry changed")
+                }
             }
             .store(in: &cancellables)
 
@@ -390,13 +455,74 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
+        Publishers.CombineLatest(settings.$shadowLift, settings.$shadowLiftEnabled)
+            .dropFirst()
+            .sink { [weak self] value, enabled in
+                self?.screenCapture?.shadowLiftAmount = enabled ? value / 100 : 0
+            }
+            .store(in: &cancellables)
+
+        settings.$additionalProfiles
+            .dropFirst()
+            .sink { [weak self] profiles in
+                guard let self else { return }
+                let changes = profiles.indices.compactMap { slot -> (Int, DisplayProfile, DisplayProfile)? in
+                    guard self.observedAdditionalProfiles.indices.contains(slot),
+                          profiles[slot] != self.observedAdditionalProfiles[slot] else { return nil }
+                    return (slot + 1, self.observedAdditionalProfiles[slot], profiles[slot])
+                }
+                self.observedAdditionalProfiles = profiles
+                guard self.settings.isRunning else { return }
+                Task { @MainActor in
+                    for (index, old, new) in changes where index < self.settings.displayCount {
+                        if old.resolution != new.resolution || old.hiDPI != new.hiDPI ||
+                            old.refreshRate != new.refreshRate || old.rotation != new.rotation ||
+                            old.gamingBoost != new.gamingBoost {
+                            await self.restartAdditionalSession(index: index)
+                        } else if let session = self.additionalSessions.first(where: { $0.index == index }) {
+                            session.server?.touchEnabled = new.touchEnabled
+                            session.capture?.shadowLiftAmount = new.effectiveShadowLift / 100
+                            if old.bitrate != new.bitrate || old.quality != new.quality {
+                                self.additionalProfileUpdateTasks[index]?.cancel()
+                                self.additionalProfileUpdateTasks[index] = Task { @MainActor [weak session] in
+                                    try? await Task.sleep(nanoseconds: 300_000_000)
+                                    guard !Task.isCancelled, let session,
+                                          self.additionalSessions.contains(where: { $0 === session }) else { return }
+                                    session.updateProfile()
+                                    self.additionalProfileUpdateTasks.removeValue(forKey: index)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .store(in: &cancellables)
+
         // Observer cho connection mode changes — restart server with new auth/ADB policy.
         settings.$connectionMode
             .dropFirst()
             .sink { [weak self] mode in
                 guard let self = self else { return }
                 Task { @MainActor in
-                    await self.handleConnectionModeChange(to: mode)
+                    self.runLifecycle { await self.handleConnectionModeChange(to: mode) }
+                }
+            }
+            .store(in: &cancellables)
+
+        settings.$additionalConnectionModes
+            .dropFirst()
+            .sink { [weak self] modes in
+                guard let self else { return }
+                let changed = modes.indices.filter {
+                    self.observedAdditionalModes.indices.contains($0) &&
+                    modes[$0] != self.observedAdditionalModes[$0]
+                }
+                self.observedAdditionalModes = modes
+                guard self.settings.isRunning else { return }
+                Task { @MainActor in
+                    for index in changed where index + 1 < self.settings.displayCount {
+                        await self.restartAdditionalSession(index: index + 1)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -411,10 +537,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] resolution in
                 guard let self = self else { return }
                 Task { @MainActor in
-                    guard self.settings.isRunning else { return }
-                    debugLog("Resolution changed to \(resolution) — restarting server to rebuild virtual display")
-                    self.stopServer()
-                    await self.startServer()
+                    self.restartServer(reason: "Resolution changed to \(resolution)")
+                }
+            }
+            .store(in: &cancellables)
+
+        settings.$displayCount
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] count in
+                guard let self else { return }
+                Task { @MainActor in
+                    self.restartServer(reason: "Virtual display count changed to \(count)")
                 }
             }
             .store(in: &cancellables)
@@ -441,13 +575,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         settings.onToggleServer = { [weak self] in
             guard let self else { return }
-            if self.settings.isRunning {
-                self.stopServer()
-            } else {
-                Task { [weak self] in
-                    await self?.startServer()
+            Task { @MainActor in
+                // A click while a start/stop is still running is ignored (the
+                // button is disabled then too): a second Start used to overlap
+                // the first one's port binding.
+                guard !self.settings.isTransitioning else { return }
+                if self.settings.isRunning {
+                    self.runLifecycle { self.stopServer() }
+                } else {
+                    self.runLifecycle { await self.startServer() }
                 }
             }
+        }
+    }
+
+    /// Start/stop work runs one request at a time, in order. Before this a
+    /// display-count change or a quick second Start could run while an
+    /// earlier start was still binding ports; that start's error path then
+    /// stopped the newer server and the ports stayed occupied.
+    @MainActor func runLifecycle(_ work: @escaping @MainActor () async -> Void) {
+        let previous = lifecycleTask
+        settings.isTransitioning = true
+        let task = Task { @MainActor in
+            await previous?.value
+            await work()
+        }
+        lifecycleTask = task
+        Task { @MainActor [weak self] in
+            await task.value
+            if let self, self.lifecycleTask == task { self.settings.isTransitioning = false }
+        }
+    }
+
+    @MainActor func restartServer(reason: String) {
+        runLifecycle { [weak self] in
+            guard let self, self.settings.isRunning else { return }
+            debugLog("\(reason) — restarting streams")
+            self.stopServer()
+            await self.startServer()
         }
     }
 
@@ -511,109 +676,82 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Setup ADB reverse port forwarding for USB connection
+    /// Start a missing local ADB daemon once, then configure USB through the
+    /// smart-socket client. Recovery runs off the UI/capture queues.
     func setupADBReverse() async {
-        let port = settings.port
-        let controlPort = port == UInt16.max ? port : port &+ 1
-        print("🔌 Setting up ADB reverse for ports \(port), \(controlPort)...")
-        debugLog("🔌 setupADBReverse() invoked for ports \(port), \(controlPort)...")
-
+        let ports = settings.usbPorts()
+        guard !ports.isEmpty else { return }
+        guard await ADBServerManager.shared.ensureRunning() else { return }
+        guard settings.usbPorts() == ports else { return }
         await Task.detached(priority: .utility) {
-            // Try common adb paths
-            let adbPaths = [
-                "/usr/local/bin/adb",
-                "/opt/homebrew/bin/adb",
-                "~/Library/Android/sdk/platform-tools/adb",
-                "/Users/\(NSUserName())/Library/Android/sdk/platform-tools/adb"
-            ]
-
-            var adbPath: String?
-            for path in adbPaths {
-                let expandedPath = NSString(string: path).expandingTildeInPath
-                if FileManager.default.fileExists(atPath: expandedPath) {
-                    adbPath = expandedPath
-                    break
-                }
-            }
-
-            // Also try 'which adb' to find it in PATH
-            if adbPath == nil {
-                let whichProcess = Process()
-                whichProcess.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-                whichProcess.arguments = ["adb"]
-                let whichPipe = Pipe()
-                whichProcess.standardOutput = whichPipe
-                whichProcess.standardError = FileHandle.nullDevice
-
-                do {
-                    try whichProcess.run()
-                    whichProcess.waitUntilExit()
-                    let data = whichPipe.fileHandleForReading.readDataToEndOfFile()
-                    if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !path.isEmpty {
-                        adbPath = path
-                    }
-                } catch {
-                    // Ignore
-                }
-            }
-
-            guard let finalAdbPath = adbPath else {
-                print("⚠️  ADB not found - USB connection may not work")
-                print("💡 Install Android SDK or run manually: adb reverse tcp:\(port) tcp:\(port)")
-                return
-            }
-
-            print("📱 Found ADB at: \(finalAdbPath)")
-
-            // Retry adb reverse up to 3 times — handles first-install authorization delay
-            for attempt in 1...3 {
-                let okMain = Self.runADBReverse(adbPath: finalAdbPath, port: port)
-                let okControl = controlPort == port || Self.runADBReverse(adbPath: finalAdbPath, port: controlPort)
-
-                if okMain && okControl {
-                    print("✅ ADB reverse setup successful: tcp:\(port) and tcp:\(controlPort)")
-                    return
-                } else {
-                    print("⚠️  ADB reverse attempt \(attempt)/3 failed")
-                    if attempt < 3 {
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let client = ADBClient()
+            do {
+                for serial in try client.devices() {
+                    // Reissuing an existing reverse can disturb its live TCP
+                    // sessions. A transiently missing control mapping must not
+                    // tear down the video mapping as well.
+                    let configured = try client.reverseList(serial: serial)
+                    for port in ports {
+                        for mappedPort in [port, port + 1] {
+                            if !configured.contains("tcp:\(mappedPort) tcp:\(mappedPort)") {
+                                try client.reverse(serial: serial, port: mappedPort)
+                                debugLog("Restored ADB reverse tcp:\(mappedPort) for \(serial)")
+                            }
+                        }
                     }
                 }
+            } catch ADBClient.Failure.unavailable {
+                debugLog("ADB server unavailable on 127.0.0.1:5037; USB reverse will retry")
+            } catch {
+                debugLog("ADB reverse deferred while USB transport recovers: \(error)")
             }
-
-            print("💡 Make sure Android device is connected via USB with debugging enabled")
         }.value
     }
 
-    private static func runADBReverse(adbPath: String, port: UInt16) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: adbPath)
-        process.arguments = ["reverse", "tcp:\(port)", "tcp:\(port)"]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            if process.terminationStatus == 0 {
-                debugLog("ADB reverse OK: tcp:\(port) -> tcp:\(port)")
-                return true
+    private func removeADBReverse(for index: Int) async {
+        guard let port = DisplaySettings.port(base: settings.port, displayIndex: index) else { return }
+        await Task.detached(priority: .utility) {
+            let client = ADBClient()
+            do {
+                for serial in try client.devices() {
+                    let configured = try client.reverseList(serial: serial)
+                    for mappedPort in [port, port + 1]
+                    where configured.contains("tcp:\(mappedPort) tcp:\(mappedPort)") {
+                        try client.removeReverse(serial: serial, port: mappedPort)
+                        debugLog("Removed ADB reverse tcp:\(mappedPort) for \(serial)")
+                    }
+                }
+            } catch {
+                debugLog("ADB reverse removal deferred: \(error)")
             }
-            debugLog("ADB reverse failed for \(port): \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
-            return false
-        } catch {
-            debugLog("Failed to run ADB reverse for \(port): \(error.localizedDescription)")
-            return false
-        }
+        }.value
     }
 
-    @MainActor
+    private func refreshWirelessDiscovery() {
+        let name = Host.current().localizedName ?? "Mac"
+        let active = settings.wirelessPorts().compactMap { index, _ -> (Int, UInt16, Data)? in
+            let server = index == 0 ? streamingServer : additionalSessions.first(where: { $0.index == index })?.server
+            // Advertise only a listener that actually bound, using its current
+            // port/authentication rather than potentially edited settings.
+            guard let port = server?.boundPort, let token = server?.expectedAuthToken else { return nil }
+            return (index, port, token)
+        }
+        if let (_, port, token) = active.first {
+            bleDiscoveryAdvertiser.start(token: token, port: port)
+        } else {
+            bleDiscoveryAdvertiser.stop()
+        }
+        let records = active.map { index, port, token in
+            let codePort = PairingCodeRegistry.shared.displays[port]?.available == true && port <= 65532 ? port + 3 : nil
+            return LANServiceRecord(macName: name, display: index + 1, port: port, token: token, codePort: codePort)
+        }
+        PairingCodeRegistry.shared.configure(active.map { index, port, token in
+            let displayName = LANServiceRecord(macName: name, display: index + 1, port: port, token: token).macName
+            return PairingCodeTarget(port: port, token: token, name: "\(displayName) · Display \(index + 1)")
+        })
+        lanServiceAdvertiser.update(records)
+    }
+
     func showPermissionAlert() {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         let isMacOS26 = version.majorVersion >= 26
@@ -644,9 +782,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        guard (0..<settings.displayCount).allSatisfy({
+            DisplaySettings.port(base: settings.port, displayIndex: $0) != nil
+        }) else {
+            await MainActor.run {
+                let alert = NSAlert()
+                alert.messageText = "Invalid port for virtual display count"
+                alert.informativeText = "Choose a lower base port or fewer displays. Each display reserves four ports."
+                alert.runModal()
+            }
+            return
+        }
+
         do {
             // Create virtual display and run ADB setup in parallel
-            virtualDisplayManager = VirtualDisplayManager()
+            virtualDisplayManager = VirtualDisplayManager(slot: 0)
             let size = settings.resolutionSize
             let refreshRate = settings.effectiveRefreshRate
             let streamSize = streamingEncodeSize(
@@ -673,15 +823,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             await MainActor.run {
                 settings.displayCreated = true
+                settings.createdDisplayIndices.insert(0)
             }
 
             // Run ADB setup (USB only) and display init wait in parallel.
             // For wireless mode, skip ADB entirely — the auth handshake gates LAN connections instead.
             await withTaskGroup(of: Void.self) { group in
-                if settings.connectionMode == .usb {
+                if settings.hasUSBDisplay {
                     group.addTask { await self.setupADBReverse() }
                 } else {
-                    debugLog("Wireless mode: skipping ADB setup")
+                    debugLog("No USB displays: skipping ADB setup")
                 }
                 group.addTask { try? await Task.sleep(nanoseconds: 500_000_000) }
             }
@@ -711,6 +862,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 debugLog("Capture method: \(method)")
                 Task { @MainActor in
                     self.settings.captureMethod = method
+                    self.settings.captureMethodsByDisplay[0] = method
                 }
             }
             try await screenCapture?.setupForVirtualDisplay(
@@ -723,11 +875,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Setup server
             streamingServer = StreamingServer(port: settings.port)
             streamingServer?.touchEnabled = settings.touchEnabled
+            screenCapture?.shadowLiftAmount = settings.profile(for: 0).effectiveShadowLift / 100
             // Clients that understand it will drive their display mode and
             // decoder at this rate instead of guessing from the panel.
             streamingServer?.targetFps = refreshRate
-            if settings.connectionMode == .wireless {
-                streamingServer?.expectedAuthToken = WirelessAuth.loadOrCreate()
+            if settings.mode(for: 0) == .wireless {
+                let token = WirelessAuth.loadOrCreate()
+                streamingServer?.expectedAuthToken = token
                 streamingServer?.onWirelessClientPaired = { [weak self] deviceName in
                     guard let self = self else { return }
                     Task { @MainActor in
@@ -740,20 +894,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Initial fallback for legacy clients. Renderer-aware clients hold
             // startup until the negotiated profile size replaces this value.
             streamingServer?.setDisplaySize(width: streamSize.width, height: streamSize.height, rotation: settings.rotation)
-            streamingServer?.onClientConnected = { [weak self] in
+            streamingServer?.onClientConnected = { [weak self, weak capture = screenCapture] in
                 guard let self = self else { return }
-                self.screenCapture?.resetKeyframeRequestThrottle()
-                self.screenCapture?.requestKeyframeOrReplayCachedFrame(force: true)
-                Task { @MainActor in
+                DispatchQueue.main.async {
+                    capture?.setReceiverConnected(true)
+                    capture?.resetKeyframeRequestThrottle()
+                    capture?.requestKeyframeOrReplayCachedFrame(force: true)
+                    self.disconnectNotifier.connected(display: 0)
+                    self.settings.connectedDisplayIndices.insert(0)
                     self.settings.clientConnected = true
                 }
             }
             // Display config is held until Android reports its renderer and the
             // capture + encoder pipeline has adopted the exact negotiated size.
             streamingServer?.onStreamPreparationRequested = {
-                [weak self] codec, clientWidth, clientHeight, completion in
+                [weak self] codec, requestedDepth, clientWidth, clientHeight, completion in
                 guard let self, let capture = self.screenCapture else {
-                    completion(0, 0)
+                    completion(0, 0, 8)
                     return
                 }
 
@@ -777,6 +934,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             width: negotiated.width,
                             height: negotiated.height,
                             codec: codec,
+                            bitDepth: requestedDepth,
                             bitrateMbps: bitrate,
                             quality: quality,
                             gamingBoost: gamingBoost,
@@ -787,10 +945,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 "client \(clientWidth ?? 0)x\(clientHeight ?? 0), " +
                                 "profile \(quality), stream \(negotiated.width)x\(negotiated.height)"
                         )
-                        completion(negotiated.width, negotiated.height)
+                        completion(negotiated.width, negotiated.height, capture.bitDepth)
                     } catch {
+                        if requestedDepth == 10 {
+                            do {
+                                try await capture.reconfigureStream(width: negotiated.width, height: negotiated.height,
+                                    codec: codec, bitDepth: 8, bitrateMbps: bitrate, quality: quality,
+                                    gamingBoost: gamingBoost, frameRate: refreshRate)
+                                completion(negotiated.width, negotiated.height, 8)
+                                return
+                            } catch { debugLog("8-bit recovery failed: \(error)") }
+                        }
                         debugLog("Unable to prepare negotiated stream: \(error)")
-                        completion(0, 0)
+                        completion(0, 0, 8)
                     }
                 }
             }
@@ -798,10 +965,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.screenCapture?.requestKeyframeOrReplayCachedFrame(force: force)
             }
 
-            streamingServer?.onClientDisconnected = { [weak self] in
+            streamingServer?.onClientDisconnected = { [weak self, weak capture = screenCapture] in
                 guard let self = self else { return }
-                Task { @MainActor in
-                    self.settings.clientConnected = false
+                DispatchQueue.main.async {
+                    capture?.setReceiverConnected(false)
+                    if self.settings.isRunning {
+                        self.disconnectNotifier.disconnected(display: 0, usb: self.settings.connectionMode == .usb)
+                    }
+                    self.settings.connectedDisplayIndices.remove(0)
+                    self.settings.clientConnected = !self.settings.connectedDisplayIndices.isEmpty
                     // Final lastConnected snapshot at the disconnect moment, then
                     // freeze (currentWirelessDevice = nil stops the rolling update
                     // in refreshStatusIndicators).
@@ -822,10 +994,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in
                     captured?.settings.currentFPS = fps
                     captured?.settings.currentBitrate = mbps
+                    captured?.settings.fpsByDisplay[0] = fps
+                    captured?.settings.bitrateByDisplay[0] = mbps
                 }
             }
 
-            streamingServer?.start()
+            streamingServer?.onDeviceIdentified = { [weak self] id in
+                DispatchQueue.main.async { self?.settings.rememberDevice(id, for: 0) }
+            }
+            screenCapture?.automaticBitrateEnabled = { [weak self] in self?.settings.automaticBitrate == true }
+            try await streamingServer?.start()
             screenCapture?.startStreaming(
                 to: streamingServer,
                 bitrateMbps: settings.effectiveBitrate,
@@ -833,13 +1011,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 gamingBoost: settings.gamingBoost,
                 frameRate: refreshRate
             )
+            if settings.displayCount > 1 {
+                for index in 1..<settings.displayCount {
+                    try await startAdditionalSession(index: index)
+                }
+            }
+
+            refreshWirelessDiscovery()
 
             await MainActor.run {
                 settings.isRunning = true
             }
+            p2pProbe.start()
 
             print("✅ Server started on port \(settings.port)")
         } catch {
+            bleDiscoveryAdvertiser.stop()
+            stopServer()
             print("❌ Failed to start: \(error)")
             await MainActor.run {
                 settings.isRunning = false
@@ -854,7 +1042,108 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func startAdditionalSession(index: Int) async throws {
+        guard let slotPort = DisplaySettings.port(base: settings.port, displayIndex: index) else { return }
+        let session = AdditionalDisplaySession(index: index, port: slotPort, settings: settings)
+        additionalSessions.append(session)
+        let token = settings.mode(for: index) == .wireless ? WirelessAuth.loadOrCreate() : nil
+        try await session.start(
+            token: token,
+            onTouch: { [weak self, weak session] x, y, action, count, x2, y2 in
+                guard let session else { return }
+                self?.handleTouch(x: x, y: y, action: action, pointerCount: count,
+                                  x2: x2, y2: y2,
+                                  displayIndex: index,
+                                  displayID: session.displayManager.displayID,
+                                  capture: session.capture)
+            },
+            onConnectionChanged: { [weak self, weak session] connected in
+                Task { @MainActor in
+                    guard let self, let session,
+                          self.additionalSessions.contains(where: { $0 === session }) else { return }
+                    if connected {
+                        self.disconnectNotifier.connected(display: index)
+                        self.settings.connectedDisplayIndices.insert(index)
+                    } else {
+                        if self.settings.isRunning {
+                            self.disconnectNotifier.disconnected(
+                                display: index, usb: self.settings.connectionMode == .usb)
+                        }
+                        self.settings.connectedDisplayIndices.remove(index)
+                        if let name = self.additionalWirelessDevices.removeValue(forKey: index) {
+                            self.pairedDeviceStore.upsert(name: name, lastConnected: Date())
+                            self.settings.additionalWirelessDevices.remove(name)
+                        }
+                    }
+                    self.settings.clientConnected = !self.settings.connectedDisplayIndices.isEmpty
+                }
+            },
+            onCaptureMethodChanged: { [weak self] method in
+                Task { @MainActor in self?.settings.captureMethodsByDisplay[index] = method }
+            },
+            onStats: { [weak self] fps, mbps in
+                Task { @MainActor in
+                    self?.settings.fpsByDisplay[index] = fps
+                    self?.settings.bitrateByDisplay[index] = mbps
+                }
+            },
+            onWirelessClientPaired: { [weak self, weak session] name in
+                Task { @MainActor in
+                    guard let self, let session,
+                          self.additionalSessions.contains(where: { $0 === session }) else { return }
+                    self.additionalWirelessDevices[index] = name
+                    self.settings.additionalWirelessDevices.insert(name)
+                    self.pairedDeviceStore.upsert(name: name, lastConnected: Date())
+                }
+            }
+        )
+        settings.createdDisplayIndices.insert(index)
+    }
+
+    @MainActor
+    private func restartAdditionalSession(index: Int) async {
+        guard settings.isRunning, index < settings.displayCount,
+              let old = additionalSessions.first(where: { $0.index == index }) else { return }
+        old.stop()
+        additionalProfileUpdateTasks[index]?.cancel()
+        additionalProfileUpdateTasks.removeValue(forKey: index)
+        additionalSessions.removeAll(where: { $0 === old })
+        settings.createdDisplayIndices.remove(index)
+        refreshWirelessDiscovery()
+        settings.captureMethodsByDisplay.removeValue(forKey: index)
+        settings.fpsByDisplay.removeValue(forKey: index)
+        settings.bitrateByDisplay.removeValue(forKey: index)
+        settings.connectedDisplayIndices.remove(index)
+        settings.clientConnected = !settings.connectedDisplayIndices.isEmpty
+        if let name = additionalWirelessDevices.removeValue(forKey: index) {
+            pairedDeviceStore.upsert(name: name, lastConnected: Date())
+            settings.additionalWirelessDevices.remove(name)
+        }
+        if settings.mode(for: index) == .usb {
+            await setupADBReverse()
+        } else {
+            await removeADBReverse(for: index)
+        }
+        do {
+            try await startAdditionalSession(index: index)
+            refreshWirelessDiscovery()
+            debugLog("Display \(index + 1) switched to \(settings.mode(for: index).rawValue)")
+        } catch {
+            debugLog("Display \(index + 1) mode switch failed: \(error)")
+        }
+    }
+
     func stopServer() {
+        bleDiscoveryAdvertiser.stop()
+        lanServiceAdvertiser.stop()
+        PairingCodeRegistry.shared.stop()
+        p2pProbe.stop()
+        additionalSessions.forEach { $0.stop() }
+        additionalProfileUpdateTasks.values.forEach { $0.cancel() }
+        additionalProfileUpdateTasks.removeAll()
+        additionalSessions.removeAll()
+        additionalWirelessDevices.removeAll()
+        settings.additionalWirelessDevices.removeAll()
         // Save display position before destroying
         virtualDisplayManager?.saveDisplayPosition()
 
@@ -864,9 +1153,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         settings.isRunning = false
         settings.displayCreated = false
+        settings.createdDisplayIndices.removeAll()
+        settings.captureMethodsByDisplay.removeAll()
         settings.clientConnected = false
+        settings.connectedDisplayIndices.removeAll()
         settings.currentFPS = 0
         settings.currentBitrate = 0
+        settings.fpsByDisplay.removeAll()
+        settings.bitrateByDisplay.removeAll()
 
         print("⏹️ Server stopped")
     }
@@ -905,8 +1199,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Touch Entry Point
 
-    func handleTouch(x: Float, y: Float, action: Int, pointerCount: Int = 1, x2: Float = 0, y2: Float = 0) {
-        guard settings.touchEnabled else { return }
+    func handleTouch(x: Float, y: Float, action: Int, pointerCount: Int = 1,
+                     x2: Float = 0, y2: Float = 0,
+                     displayIndex: Int = 0,
+                     displayID requestedDisplayID: CGDirectDisplayID? = nil,
+                     capture requestedCapture: ScreenCapture? = nil) {
+        guard settings.profile(for: displayIndex).touchEnabled else { return }
+
+        // Pre-arm full-rate pacing before posting the input event. The encoder,
+        // decoder, and capture session stay alive during idle; this is only an
+        // immediate cadence hint and never rebuilds pipeline state.
+        (requestedCapture ?? screenCapture)?.noteInteractiveActivity()
 
         if !AXIsProcessTrusted() {
             if !accessibilityWarningShown {
@@ -919,7 +1222,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        guard let displayID = virtualDisplayManager?.displayID else { return }
+        guard let displayID = requestedDisplayID ?? virtualDisplayManager?.displayID else { return }
         let bounds = CGDisplayBounds(displayID)
 
         let p1 = CGPoint(

@@ -3,18 +3,24 @@ struct CaptureLifecycleController {
     private(set) var isSleepSuspended = false
     private(set) var recoveryInProgress = false
     private(set) var fallbackActive = false
+    private(set) var isReceiverSuspended = false
     private var generation: UInt64 = 0
 
     var shouldIgnoreStreamStop: Bool {
-        !isStreaming || isSleepSuspended || recoveryInProgress || fallbackActive
+        !isStreaming || isSleepSuspended || isReceiverSuspended || recoveryInProgress || fallbackActive
     }
 
-    mutating func startStreaming() {
+    var canSubmitFrames: Bool {
+        isStreaming && !isSleepSuspended && !isReceiverSuspended
+    }
+
+    mutating func startStreaming(receiverConnected: Bool = true) {
         generation &+= 1
         isStreaming = true
         isSleepSuspended = false
         recoveryInProgress = false
         fallbackActive = false
+        isReceiverSuspended = !receiverConnected
     }
 
     mutating func stopStreaming() {
@@ -23,6 +29,23 @@ struct CaptureLifecycleController {
         isSleepSuspended = false
         recoveryInProgress = false
         fallbackActive = false
+        isReceiverSuspended = false
+    }
+
+    /// Disconnect is independent of idle content and system sleep.
+    mutating func suspendForReceiver() -> Bool {
+        guard isStreaming, !isReceiverSuspended else { return false }
+        generation &+= 1
+        isReceiverSuspended = true
+        recoveryInProgress = false
+        fallbackActive = false
+        return true
+    }
+
+    mutating func resumeForReceiver() -> UInt64? {
+        guard isStreaming, isReceiverSuspended else { return nil }
+        isReceiverSuspended = false
+        return beginRuntimeRecovery()
     }
 
     /// Returns true when active capture resources need to be suspended.
@@ -49,6 +72,10 @@ struct CaptureLifecycleController {
         guard isStreaming, isSleepSuspended, !recoveryInProgress else {
             return nil
         }
+        if isReceiverSuspended {
+            isSleepSuspended = false
+            return nil
+        }
         generation &+= 1
         recoveryInProgress = true
         return generation
@@ -56,6 +83,7 @@ struct CaptureLifecycleController {
 
     mutating func beginRuntimeRecovery() -> UInt64? {
         guard isStreaming,
+              !isReceiverSuspended,
               !isSleepSuspended,
               !recoveryInProgress,
               !fallbackActive else {
@@ -67,7 +95,7 @@ struct CaptureLifecycleController {
     }
 
     func isCurrentRecovery(_ token: UInt64) -> Bool {
-        isStreaming && recoveryInProgress && generation == token
+        isStreaming && !isReceiverSuspended && recoveryInProgress && generation == token
     }
 
     mutating func completeRecovery(_ token: UInt64) -> Bool {
@@ -87,6 +115,7 @@ struct CaptureLifecycleController {
 
     mutating func beginFallback() -> Bool {
         guard isStreaming,
+              !isReceiverSuspended,
               !isSleepSuspended,
               !recoveryInProgress,
               !fallbackActive else {

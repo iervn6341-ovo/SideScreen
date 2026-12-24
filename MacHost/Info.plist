@@ -2,19 +2,30 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key>
-    <string>Side Screen</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.sidescreen.app</string>
-    <key>CFBundleVersion</key>
-    <string>0.7.0</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.7.0</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
+	<key>CFBundleIdentifier</key>
+	<string>com.sidescreen.app</string>
+	<key>CFBundleName</key>
+	<string>Side Screen</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.7.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.7.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SideScreen uses the local network to help your tablet find this Mac and connect for streaming.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_sidescreen-lan._tcp</string>
+        <string>_sidescreen._tcp</string>
+        <string>_sidescreen-v._udp</string>
+        <string>_sidescreen-ipad._tcp</string>
+    </array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>SideScreen uses Bluetooth to let your paired tablet discover this Mac's current Wi-Fi address.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
 </dict>
 </plist>

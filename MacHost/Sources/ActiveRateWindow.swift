@@ -34,7 +34,8 @@ struct ActiveRateWindow {
         isFirstWindow = true
     }
 
-    mutating func record(bytes newBytes: Int, nowNs: UInt64) -> Sample? {
+    /// `countFrame` is false for the second and later strips of one captured frame.
+    mutating func record(bytes newBytes: Int, nowNs: UInt64, countFrame: Bool = true) -> Sample? {
         let resumedAfterIdle = lastFrameNs.map {
             nowNs >= $0 && nowNs - $0 >= idleResetNs
         } ?? false
@@ -50,7 +51,7 @@ struct ActiveRateWindow {
 
         lastFrameNs = nowNs
         bytes += UInt64(max(0, newBytes))
-        frames += 1
+        if countFrame { frames += 1 }
 
         guard let start = windowStartNs, nowNs >= start else {
             reset()

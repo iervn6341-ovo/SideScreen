@@ -1,6 +1,10 @@
 import Foundation
 import AppKit
 
+// Finder/terminal launches must not make frameworks or child processes inherit
+// a repository working directory on an external disk.
+FileManager.default.changeCurrentDirectoryPath("/private/tmp")
+
 print("🚀 Side Screen starting...")
 
 // No args needed

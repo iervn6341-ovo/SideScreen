@@ -46,4 +46,15 @@ final class ActiveRateWindowTests: XCTestCase {
 
         XCTAssertEqual(sample?.mbps ?? 0, 64, accuracy: 0.001)
     }
+
+    func testStripsOfOneFrameCountOnceButAllTheirBytesCount() {
+        var window = ActiveRateWindow(reportIntervalNs: 1_000_000_000, idleResetNs: 500_000_000)
+        XCTAssertNil(window.record(bytes: 0, nowNs: 1_000_000_000))
+        XCTAssertNil(window.record(bytes: 1_000_000, nowNs: 1_400_000_000))
+        XCTAssertNil(window.record(bytes: 1_000_000, nowNs: 1_400_000_000, countFrame: false))
+        XCTAssertNil(window.record(bytes: 1_000_000, nowNs: 1_800_000_000))
+        let sample = window.record(bytes: 1_000_000, nowNs: 2_000_000_000, countFrame: false)
+        XCTAssertEqual(sample?.fps ?? 0, 2, accuracy: 0.001)
+        XCTAssertEqual(sample?.mbps ?? 0, 32, accuracy: 0.001)
+    }
 }

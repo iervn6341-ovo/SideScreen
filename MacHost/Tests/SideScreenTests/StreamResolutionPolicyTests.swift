@@ -5,9 +5,9 @@ final class StreamResolutionPolicyTests: XCTestCase {
     private let logical = StreamResolutionPolicy.Size(width: 1920, height: 1200)
     private let physical = StreamResolutionPolicy.Size(width: 3840, height: 2400)
 
-    func testLosslessAlwaysKeepsFullRetinaSource() {
+    func testMaximumQualityRespectsNegotiatedReceiverBudget() {
         let result = resolve(quality: "lossless", client: .init(width: 2560, height: 1600))
-        XCTAssertEqual(result, physical)
+        XCTAssertEqual(result, .init(width: 2560, height: 1600))
     }
 
     func testHighTargetsClientNativeRenderer() {

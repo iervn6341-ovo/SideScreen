@@ -1,5 +1,10 @@
 // swift-tools-version: 5.9
 import PackageDescription
+import Foundation
+
+let sourcesPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("Sources").path
 
 let package = Package(
     name: "SideScreen",
@@ -14,26 +19,28 @@ let package = Package(
             name: "SideScreen",
             targets: ["SideScreen"])
     ],
+    dependencies: [.package(path: "../Shared/PairingKit")],
     targets: [
+        .target(name: "ShadowProcessing", path: "ShadowProcessing"),
         .executableTarget(
             name: "SideScreen",
-            dependencies: [],
+            dependencies: ["ShadowProcessing", .product(name: "SideScreenPairing", package: "PairingKit")],
             path: "Sources",
             cSettings: [
-                .unsafeFlags(["-I", "Sources"])
+                .unsafeFlags(["-I", sourcesPath])
             ],
             swiftSettings: [
-                .unsafeFlags(["-Xcc", "-fmodule-map-file=Sources/module.modulemap"])
+                .unsafeFlags(["-Xcc", "-fmodule-map-file=\(sourcesPath)/module.modulemap"])
             ]),
         .testTarget(
             name: "SideScreenTests",
-            dependencies: ["SideScreen"],
+            dependencies: ["SideScreen", .product(name: "SideScreenPairing", package: "PairingKit")],
             path: "Tests/SideScreenTests",
             cSettings: [
-                .unsafeFlags(["-I", "Sources"])
+                .unsafeFlags(["-I", sourcesPath])
             ],
             swiftSettings: [
-                .unsafeFlags(["-Xcc", "-fmodule-map-file=Sources/module.modulemap"])
+                .unsafeFlags(["-Xcc", "-fmodule-map-file=\(sourcesPath)/module.modulemap"])
             ]
         )
     ]

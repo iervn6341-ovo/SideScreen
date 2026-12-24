@@ -4,9 +4,15 @@ import CGVirtualDisplayBridge
 
 /// Manages virtual display creation and lifecycle using CGVirtualDisplay API
 class VirtualDisplayManager {
+    let slot: Int
+    private var previousMain: CGDirectDisplayID?
     private var virtualDisplay: CGVirtualDisplay?
     private var displayDescriptor: CGVirtualDisplayDescriptor?
     private var displaySettings: CGVirtualDisplaySettings?
+
+    init(slot: Int = 0) {
+        self.slot = slot
+    }
 
     var displayID: CGDirectDisplayID? {
         return virtualDisplay?.displayID
@@ -33,6 +39,8 @@ class VirtualDisplayManager {
         // Clean up existing display if any
         destroyDisplay()
 
+        previousMain = CGMainDisplayID()
+
         // Physical pixels = 2x logical when HiDPI, 1x otherwise
         let physW = hiDPI ? width * 2 : width
         let physH = hiDPI ? height * 2 : height
@@ -55,7 +63,9 @@ class VirtualDisplayManager {
         // Use width * 10000 + height so (3840,2400) ≠ (2400,3840) — avoids portrait/landscape collision
         descriptor.productID = UInt32((physW * 10000 + physH) & 0xFFFFFFFF)
         descriptor.vendorID = 0xEEEE
-        descriptor.serialNum = 0x0001
+        // The serial must differ even when every tablet uses the same mode.
+        // Otherwise macOS can reuse one display's arrangement for another.
+        descriptor.serialNum = UInt32(slot + 1)
 
         self.displayDescriptor = descriptor
 
@@ -150,7 +160,7 @@ class VirtualDisplayManager {
             throw VirtualDisplayError.mirrorModeFailed("Failed to configure mirror mode: \(mirrorResult)")
         }
 
-        let completeResult = CGCompleteDisplayConfiguration(config, .permanently)
+        let completeResult = CGCompleteDisplayConfiguration(config, .forSession)
 
         if completeResult != CGError.success {
             throw VirtualDisplayError.mirrorModeFailed("Failed to complete mirror configuration: \(completeResult)")
@@ -184,7 +194,7 @@ class VirtualDisplayManager {
             throw VirtualDisplayError.mirrorModeFailed("Failed to disable mirror mode: \(mirrorResult)")
         }
 
-        let completeResult = CGCompleteDisplayConfiguration(config, .permanently)
+        let completeResult = CGCompleteDisplayConfiguration(config, .forSession)
 
         if completeResult != CGError.success {
             throw VirtualDisplayError.mirrorModeFailed("Failed to complete configuration: \(completeResult)")
@@ -220,7 +230,7 @@ class VirtualDisplayManager {
             throw VirtualDisplayError.configurationFailed("Failed to set display origin: \(originResult)")
         }
 
-        let completeResult = CGCompleteDisplayConfiguration(config, .permanently)
+        let completeResult = CGCompleteDisplayConfiguration(config, .forSession)
 
         if completeResult != CGError.success {
             throw VirtualDisplayError.configurationFailed("Failed to complete configuration: \(completeResult)")
@@ -233,29 +243,46 @@ class VirtualDisplayManager {
     func saveDisplayPosition() {
         guard let position = getDisplayPosition() else { return }
         let defaults = UserDefaults.standard
-        defaults.set(Int(position.x), forKey: "SideScreen_positionX")
-        defaults.set(Int(position.y), forKey: "SideScreen_positionY")
-        defaults.set(true, forKey: "SideScreen_hasPosition")
+        let suffix = slot == 0 ? "" : "_\(slot + 1)"
+        defaults.set(Int(position.x), forKey: "SideScreen_positionX\(suffix)")
+        defaults.set(Int(position.y), forKey: "SideScreen_positionY\(suffix)")
+        defaults.set(true, forKey: "SideScreen_hasPosition\(suffix)")
         print("💾 Saved display position: (\(Int(position.x)), \(Int(position.y)))")
     }
 
     /// Restore saved display position
     func restoreDisplayPosition() {
+        defer { preservePreviousMain() }
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: "SideScreen_hasPosition") else {
+        let suffix = slot == 0 ? "" : "_\(slot + 1)"
+        guard defaults.bool(forKey: "SideScreen_hasPosition\(suffix)") else {
             print("📍 No saved display position found")
             return
         }
 
-        let x = defaults.integer(forKey: "SideScreen_positionX")
-        let y = defaults.integer(forKey: "SideScreen_positionY")
+        let x = defaults.integer(forKey: "SideScreen_positionX\(suffix)")
+        let y = defaults.integer(forKey: "SideScreen_positionY\(suffix)")
 
+        if x == 0 && y == 0, let previousMain, CGDisplayIsOnline(previousMain) != 0 { return }
         do {
             try setDisplayPosition(x: Int32(x), y: Int32(y))
             print("📍 Restored display position: (\(x), \(y))")
         } catch {
             print("⚠️  Failed to restore display position: \(error)")
         }
+    }
+
+    /// Preserve the user's actual pre-creation main display (which may itself
+    /// be Sidecar); do not guess physical hardware from a vendor identifier.
+    private func preservePreviousMain() {
+        guard let id = displayID, CGMainDisplayID() == id,
+              let previousMain, previousMain != id, CGDisplayIsOnline(previousMain) != 0 else { return }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
+        let result = CGConfigureDisplayOrigin(config, previousMain, 0, 0)
+        let move = CGConfigureDisplayOrigin(config, id, Int32(CGDisplayBounds(previousMain).width), 0)
+        guard result == .success, move == .success else { CGCancelDisplayConfiguration(config); return }
+        _ = CGCompleteDisplayConfiguration(config, .forSession)
     }
 
     /// Verify the virtual display is registered in the system display list

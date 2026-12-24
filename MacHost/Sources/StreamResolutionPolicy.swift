@@ -25,10 +25,9 @@ struct StreamResolutionPolicy {
 
         let requested: Size
         if quality == "lossless", !gamingBoost {
-            // Firepower mode: never discard Retina samples before encoding.
-            // The client may downsample once at presentation time, but every
-            // source pixel remains available to the codec.
-            requested = source
+            // Maximum quality must still respect the negotiated renderer /
+            // hardware decode budget. Oversampling beyond it overloads tablets.
+            requested = fit(source, within: client ?? source)
         } else if quality == "high", !gamingBoost {
             // High targets the client's native renderer. Encoding beyond that
             // brings little visible benefit while reducing bits per pixel.

@@ -3,6 +3,7 @@ import Security
 
 enum WirelessAuth {
     static let userDefaultsKey = "wireless.authToken"
+    static let tokenResetNotification = Notification.Name("SideScreenWirelessTokenReset")
 
     static func generateToken() -> Data {
         var bytes = [UInt8](repeating: 0, count: 32)
@@ -31,7 +32,11 @@ enum WirelessAuth {
     @discardableResult
     static func reset(defaults: UserDefaults = .standard) -> Data {
         defaults.removeObject(forKey: userDefaultsKey)
-        return loadOrCreate(defaults: defaults)
+        let token = loadOrCreate(defaults: defaults)
+        if defaults === UserDefaults.standard {
+            NotificationCenter.default.post(name: tokenResetNotification, object: nil)
+        }
+        return token
     }
 
     static func validate(_ candidate: Data, expected: Data) -> Bool {

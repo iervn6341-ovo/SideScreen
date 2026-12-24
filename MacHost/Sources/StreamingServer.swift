@@ -33,6 +33,13 @@ private enum WireMessage {
     static let requestRenderSize: UInt8 = 14
     /// Client→server: type + width(Int32 BE) + height(Int32 BE).
     static let clientRenderSize: UInt8 = 15
+    // Payload-free opt-in; legacy hosts can ignore it. Only opted-in clients
+    // receive bitDepthSelected, before display config / the first frame.
+    static let clientMain10: UInt8 = 16
+    static let bitDepthSelected: UInt8 = 17
+    static let clientNeedsEightBit: UInt8 = 18
+    /// One strip's access unit over TCP (USB tile mode): type, tile, flags, size(4), payload.
+    static let tileFrame: UInt8 = 21
 }
 
 private extension NWEndpoint {
@@ -52,12 +59,19 @@ private extension NWEndpoint {
 }
 
 class StreamingServer {
+    var diagnosticLabel: String { "port=\(port)" }
+    private let timing: PipelineTiming
     private let port: UInt16
     private var controlPort: UInt16 { port == UInt16.max ? port : port &+ 1 }
     private var listener: NWListener?
     private var controlListener: NWListener?
     private var connection: NWConnection?
     private var controlConnection: NWConnection?
+    private var controlConnectionAcceptedAtNs: UInt64 = 0
+    // A checklist socket reads one config byte and immediately closes. Keep
+    // loopback newcomers provisional until they either send client data or
+    // remain open after the checklist has read its response.
+    private var pendingLoopbackConnections: [UUID: NWConnection] = [:]
     var onClientConnected: (() -> Void)?
     var onClientDisconnected: (() -> Void)?
     /// Fired once per connection during protocol startup, BEFORE the display
@@ -66,7 +80,7 @@ class StreamingServer {
     var onCodecNegotiated: ((StreamCodec) -> Void)?
     /// Asynchronously prepares capture + encoder at the negotiated dimensions.
     /// Completion returns the exact dimensions that will be present in the SPS.
-    var onStreamPreparationRequested: ((StreamCodec, Int?, Int?, @escaping (Int, Int) -> Void) -> Void)?
+    var onStreamPreparationRequested: ((StreamCodec, Int, Int?, Int?, @escaping (Int, Int, Int) -> Void) -> Void)?
     // Touch callback: (x1, y1, action, pointerCount, x2, y2)
     var onTouchEvent: ((Float, Float, Int, Int, Float, Float) -> Void)?
     var onStats: ((Double, Double) -> Void)?
@@ -75,6 +89,12 @@ class StreamingServer {
     // handled regardless. When false, incoming touch frames are dropped
     // immediately without parsing or dispatching to main queue.
     var touchEnabled: Bool = true
+
+    /// User setting, read at each negotiation. 10-bit costs a Metal conversion
+    /// per frame; streaming a video drew about 65% GPU against 27% with the
+    /// same video on the Mac's own screen (2026-11-01).
+    static let prefersEightBitKey = "SideScreen_preferEightBit"
+    static var prefersEightBit: Bool { UserDefaults.standard.bool(forKey: prefersEightBitKey) }
 
     // Wireless auth: when non-nil, non-loopback connections must present this
     // 32-byte token before being allowed to proceed. nil means wireless mode
@@ -107,10 +127,43 @@ class StreamingServer {
     private var udpListener: NWListener?
     private var udpConnection: NWConnection?
     private var udpActive = false  // read/written on frameQueue
+    private var udpInFlightFrames = 0
     private var udpFrameId: UInt32 = 0
+    private var udpSessionToken = Data()
+    private var udpV2Allowed = false
+    private var udpV2Disabled = false
+    private var udpLastHelloNs: UInt64 = 0
+    private var udpLeaseTimer: DispatchSourceTimer?
     private static let udpHelloMagic: [UInt8] = Array("SSUD".utf8)
     private static let udpPayloadSize = 1200
-    private var udpPort: UInt16 { port >= UInt16.max - 1 ? port : port + 2 }
+
+    // MARK: Tile mode (dirty-region strips)
+    //
+    // Negotiated with "tiles": N in the hello and capabilities. While active,
+    // each strip is an independent stream: datagram flags bit1 marks a tile
+    // datagram and the reserved byte carries the strip index; every strip has
+    // its own frameId sequence and its own IDR recovery. Full frames are not
+    // sent. Old clients never advertise tiles and see no change. USB has no
+    // UDP path, so a client that sent "tileTcp" gets its strips as TCP messages:
+    // a full frame took about 50 ms there, against about 17 ms for strips.
+    private var clientSupportsTiles = false
+    /// The receiver shows a frame's strips together ("tileSync" capability).
+    private var clientSyncsTiles = false
+    private var clientAcceptsTcpTiles = false
+    // TCP strips (frameQueue). A dropped strip waits for its IDR: later P-frames
+    // would decode against a reference the receiver never got.
+    private let maxTileTcpInFlight = 12
+    private var tileTcpInFlight = 0
+    private var tileTcpBroken = Set<Int>()
+    private var tileTcpKeyframeRequestNs: [Int: UInt64] = [:]
+    private var tileModeActive = false // frameQueue
+    private var tileFrameIds: [UInt32] = []
+    private var lastCountedTileGroup: UInt32 = 0 // frameQueue
+    /// Fired on frameQueue when tile mode starts or stops for this client.
+    var onTileModeChanged: ((Bool) -> Void)?
+    /// Receiver lost a strip's reference chain (tile index).
+    var onTileKeyframeRequested: ((Int) -> Void)?
+    private var udpPort: UInt16 { port == 0 ? (udpListener?.port?.rawValue ?? 0) : (port >= UInt16.max - 1 ? port : port + 2) }
 
     private let frameQueue = DispatchQueue(label: "frameQueue", qos: .userInteractive)
     private let receiveQueue = DispatchQueue(label: "receiveQueue", qos: .userInteractive)
@@ -128,17 +181,30 @@ class StreamingServer {
     private var isControlReceiving = false
     private var isStopped = false
     private var connectionReady = false
+    private var earlyDisplayConfigSent = false
     private var waitingForSyncFrame = false
     private var clientSupportsFrameMetadata = false
     private var clientIsAvcOnly = false
+    private var clientSupportsMain10 = false
+    private var clientBitDepthNegotiation = false
+    private var selectedBitDepth = 8
     private var clientSupportsTargetFps = false
     private var clientSupportsRenderSize = false
     private var clientRenderWidth: Int?
     private var clientRenderHeight: Int?
     private var renderSizeNegotiationTimedOut = false
     private var startupPreparationInProgress = false
+    private var capabilityRevision: UInt64 = 0
     private var startupCodecSent = false
     private var activeStreamReconfigurationInProgress = false
+    private var extensionRequested = false
+    private var extensionAnswered = false
+    private var extensionCapabilitiesReceived = false
+    private var decoderWidth: Int?
+    private var decoderHeight: Int?
+    var onReceiverFeedback: ((ReceiverFeedback) -> Void)?
+    var onReceiverTelemetry: ((Double, Double, Int) -> Void)?
+    var onDeviceIdentified: ((String) -> Void)?
     private var inputBuffer = Data()
     private var controlInputBuffer = Data()
     private struct PendingFrame {
@@ -154,66 +220,85 @@ class StreamingServer {
     private let syncRecoveryRequestIntervalNs: UInt64 = 750_000_000
     private var sendInFlightCount = 0
     private var pendingFrame: PendingFrame?
+    private let captureGate = TransportFrameGate()
+    var canAcceptCaptureFrame: Bool { captureGate.isOpen }
+    var onSendCapacityAvailable: (() -> Void)?
+
+    private func refreshCaptureGate() {
+        if captureGate.update(tcpFrames: sendInFlightCount, pending: pendingFrame != nil, udp: udpActive, udpFrames: udpInFlightFrames) {
+            onSendCapacityAvailable?()
+        }
+    }
     private var sendGeneration: UInt64 = 0
     private var lastSyncRecoveryRequestNs: UInt64 = 0
 
     init(port: UInt16) {
         self.port = port
+        self.timing = PipelineTiming(label: "port=\(port)/send")
     }
 
-    func start() {
+    var boundPort: UInt16? { listener?.port?.rawValue }
+
+    func start(startupTimeout: TimeInterval = 5) async throws {
+        guard listener == nil else {
+            throw NSError(domain: "StreamingServer", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Server is already starting or running"])
+        }
+        try Task.checkCancellation()
+        // A server stopped just before (restart) may still hold these ports.
+        if port != 0 {
+            await ListenerReleaseTracker.waitForRelease(of: [port, controlPort, udpPort], timeout: 2)
+            try Task.checkCancellation()
+        }
         isStopped = false
         do {
-            let params = makeTCPParameters(serviceClass: .interactiveVideo)
-
-            listener = try NWListener(using: params, on: NWEndpoint.Port(integerLiteral: port))
-
-            listener?.newConnectionHandler = { [weak self] newConnection in
-                self?.handleConnection(newConnection)
+            let video = try NWListener(using: makeTCPParameters(serviceClass: .interactiveVideo),
+                                       on: NWEndpoint.Port(rawValue: port)!)
+            listener = video
+            video.newConnectionHandler = { [weak self] in self?.handleConnection($0) }
+            // Await each listener before reporting success. A failed control
+            // bind must release the already-bound video port too.
+            try await awaitReady(video, port: port, timeout: startupTimeout)
+            if controlPort != port && port != 0 {
+                let control = try NWListener(using: makeTCPParameters(serviceClass: .signaling),
+                                             on: NWEndpoint.Port(rawValue: controlPort)!)
+                controlListener = control
+                control.newConnectionHandler = { [weak self] in self?.handleControlConnection($0) }
+                try await awaitReady(control, port: controlPort, timeout: startupTimeout)
             }
-
-            listener?.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    debugLog("TCP Server listening on port \(self.port)")
-                case .failed(let error):
-                    debugLog("Server failed: \(error)")
-                default:
-                    break
-                }
-            }
-
-            listener?.start(queue: networkQueue)
-
-            if controlPort != port {
-                // Keep touch, ping/pong, and recovery requests out of the
-                // video access class. On Wi-Fi this lets short control packets
-                // jump ahead of a burst of UDP video datagrams.
-                let controlParams = makeTCPParameters(serviceClass: .signaling)
-                controlListener = try NWListener(using: controlParams, on: NWEndpoint.Port(integerLiteral: controlPort))
-                controlListener?.newConnectionHandler = { [weak self] newConnection in
-                    self?.handleControlConnection(newConnection)
-                }
-                controlListener?.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        debugLog("Control TCP server listening on port \(self.controlPort)")
-                    case .failed(let error):
-                        debugLog("Control server failed: \(error)")
-                    default:
-                        break
-                    }
-                }
-                controlListener?.start(queue: networkQueue)
-            }
-
-            // UDP video path is wireless-only (USB/loopback keeps TCP).
-            if expectedAuthToken != nil {
-                startUdpVideoListener()
-            }
+            try Task.checkCancellation()
+            guard !isStopped, listener === video else { throw CancellationError() }
+            if expectedAuthToken != nil { startUdpVideoListener() }
         } catch {
-            debugLog("Failed to start server: \(error)")
+            stop()
+            throw error
         }
+    }
+
+    private func awaitReady(_ listener: NWListener, port: UInt16, timeout: TimeInterval) async throws {
+        let gate = ListenerStartupGate()
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                debugLog("TCP listener ready on port \(listener.port?.rawValue ?? port)")
+                gate.resolve(.success(()))
+            case .waiting(let error):
+                if case .posix(.EADDRINUSE) = error {
+                    gate.resolve(.failure(StreamingServerStartError.listenerFailed(port: port, underlying: error)))
+                } else { gate.noteWaitingError(error) }
+            case .failed(let error):
+                gate.resolve(.failure(StreamingServerStartError.listenerFailed(port: port, underlying: error)))
+            case .cancelled:
+                gate.resolve(.failure(StreamingServerStartError.cancelledBeforeReady(port: port)))
+            default: break
+            }
+        }
+        let expiry = DispatchWorkItem { gate.resolveTimeout(port: port) }
+        networkQueue.asyncAfter(deadline: .now() + max(0, timeout), execute: expiry)
+        defer { expiry.cancel(); listener.stateUpdateHandler = nil }
+        listener.start(queue: networkQueue)
+        try await gate.wait()
+        try Task.checkCancellation()
     }
 
     private func startUdpVideoListener() {
@@ -221,6 +306,7 @@ class StreamingServer {
             let params = NWParameters.udp
             params.allowLocalEndpointReuse = true
             params.serviceClass = .interactiveVideo
+            params.includePeerToPeer = true
             let listener = try NWListener(using: params, on: NWEndpoint.Port(integerLiteral: udpPort))
             listener.newConnectionHandler = { [weak self] conn in
                 self?.handleUdpConnection(conn)
@@ -248,8 +334,7 @@ class StreamingServer {
             switch state {
             case .failed, .cancelled:
                 if self.udpConnection === conn {
-                    self.udpConnection = nil
-                    self.frameQueue.async { self.udpActive = false }
+                    self.fallbackFromUDP(reason: "socket failure")
                     debugLog("UDP video path lost — falling back to TCP video")
                 }
             default:
@@ -264,22 +349,195 @@ class StreamingServer {
         conn.receiveMessage { [weak self, weak conn] data, _, _, error in
             guard let self, let conn, error == nil else { return }
 
-            if let data,
-               data.count == 4 + 32,
-               Array(data.prefix(4)) == Self.udpHelloMagic,
-               let expected = self.expectedAuthToken,
-               WirelessAuth.validate(Data(data.dropFirst(4)), expected: expected) {
-                if self.udpConnection !== conn {
-                    self.udpConnection?.cancel()
-                    self.udpConnection = conn
-                    debugLog("UDP video path active (authenticated hello from \(conn.endpoint))")
+            if let data, data.count == 36, self.connection != nil {
+                let v2 = data.prefix(4) == Data("SSU2".utf8)
+                let validV2 = v2 && self.udpV2Allowed && !self.udpV2Disabled &&
+                    WirelessAuth.validate(Data(data.dropFirst(4)), expected: self.udpSessionToken)
+                let validLegacy = !v2 && !self.udpV2Allowed && Array(data.prefix(4)) == Self.udpHelloMagic &&
+                    self.expectedAuthToken.map { WirelessAuth.validate(Data(data.dropFirst(4)), expected: $0) } == true
+                if validV2 || validLegacy {
+                    let changed = self.udpConnection !== conn
+                    if changed {
+                        self.udpConnection?.cancel()
+                        self.udpConnection = conn
+                        debugLog("UDP video path active (authenticated hello from \(conn.endpoint), v2=\(validV2))")
+                    }
+                    if validV2 {
+                        self.udpLastHelloNs = DispatchTime.now().uptimeNanoseconds
+                        conn.send(content: Data("SSA2".utf8), completion: .idempotent)
+                        self.startUDPLease()
+                    }
+                    self.frameQueue.async {
+                        guard self.udpConnection === conn else { return }
+                        self.udpActive = true
+                        if changed {
+                            self.udpInFlightFrames = 0
+                            self.pendingFrame = nil
+                            self.waitingForSyncFrame = true
+                            self.onKeyframeRequested?(true)
+                        }
+                        self.refreshCaptureGate()
+                        self.updateTileMode()
+                    }
                 }
-                self.frameQueue.async { self.udpActive = true }
             }
 
             // Keep listening: the client re-hellos every ~2s as keepalive.
             self.receiveUdpHello(on: conn)
         }
+    }
+
+    private func startUDPLease() {
+        guard udpLeaseTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: networkQueue)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            if DispatchTime.now().uptimeNanoseconds - self.udpLastHelloNs > 3_000_000_000 {
+                self.udpV2Disabled = true
+                self.fallbackFromUDP(reason: "UDP heartbeat expired")
+            }
+        }
+        udpLeaseTimer = timer; timer.resume()
+    }
+
+    private func fallbackFromUDP(reason: String) {
+        udpLeaseTimer?.cancel(); udpLeaseTimer = nil
+        let old = udpConnection; udpConnection = nil; old?.cancel()
+        let notice = udpV2Allowed ? StreamExtension.encode(["version": 1, "kind": "transport", "mode": "tcp"]) : nil
+        let control = connection
+        frameQueue.async { [weak self, weak control] in
+            guard let self, let control, self.connection === control, !self.isStopped else { return }
+            // Notify before the first TCP keyframe; keep header/payload framing ordered.
+            if let connection = self.connection, let notice {
+                connection.send(content: notice, completion: .idempotent)
+            }
+            self.udpActive = false
+            self.udpInFlightFrames = 0
+            self.waitingForSyncFrame = true
+            self.pendingFrame = nil
+            self.refreshCaptureGate()
+            self.updateTileMode()
+            self.onKeyframeRequested?(true)
+        }
+        debugLog("UDP fallback: \(reason)")
+    }
+
+    /// frameQueue only. `notify` is false when a new session replaces the
+    /// old one: the new client has not opted into extension messages yet.
+    private func updateTileMode(notify: Bool = true) {
+        let overTCP = clientAcceptsTcpTiles && connectionReady && connection?.endpoint.isLoopback == true
+        let active = clientSupportsTiles && (udpActive || overTCP) && connection != nil && !isStopped
+        guard active != tileModeActive else { return }
+        tileModeActive = active // tileFrameIds kept: see sendTileLayout
+        debugLog("Tiles[\(diagnosticLabel)]: tile mode \(active ? "on" : "off")")
+        // Tell a still-connected receiver to return to full frames.
+        if !active, notify, let connection,
+           let message = StreamExtension.encode(["version": 1, "kind": "tileLayout", "off": true]) {
+            connection.send(content: message, completion: .idempotent)
+        }
+        onTileModeChanged?(active)
+    }
+
+    /// Strip geometry for the receiver; queued before any tile datagram.
+    func sendTileLayout(_ layout: TileLayout) {
+        frameQueue.async { [weak self] in
+            guard let self, self.tileModeActive, let connection = self.connection else { return }
+            var object = layout.extensionObject
+            if self.clientSyncsTiles { object["sync"] = 1 }
+            guard let message = StreamExtension.encode(object) else { return }
+            // Ids stay monotonic across re-layouts: strip datagrams sent before
+            // this message can reach the client's fresh reassemblers after it
+            // (UDP still queued behind TCP), and a reset to 0 would then make
+            // every later frame look old — a strip dropped without a loss.
+            if self.tileFrameIds.count != layout.strips.count {
+                self.tileFrameIds = Array(repeating: 0, count: layout.strips.count)
+            }
+            connection.send(content: message, completion: .idempotent)
+        }
+    }
+
+    /// One strip's Annex-B access unit, fragmented like full frames but
+    /// tagged with its strip index. Fire-and-forget on the active UDP flow.
+    func sendTileFrame(tile: Int, data: Data, timestamp: UInt64, isKeyframe: Bool, group: TileFrameGroup) {
+        frameQueue.async { [weak self] in
+            guard let self, self.tileModeActive,
+                  self.tileFrameIds.indices.contains(tile), tile < 256 else { return }
+            let data = self.clientSyncsTiles ? group.wirePrefix + data : data
+            guard self.udpActive, let conn = self.udpConnection else {
+                self.sendTileFrameTCP(tile: tile, data: data, timestamp: timestamp, isKeyframe: isKeyframe,
+                                  countFrame: self.countsAsNewFrame(group))
+                return
+            }
+            let payloadSize = Self.udpPayloadSize
+            let total = (data.count + payloadSize - 1) / payloadSize
+            guard total > 0, total <= Int(UInt16.max) else { return }
+            self.tileFrameIds[tile] &+= 1
+            let fid = self.tileFrameIds[tile]
+            let flags: UInt8 = (isKeyframe ? 1 : 0) | 2
+            conn.batch {
+                var offset = data.startIndex
+                var idx: UInt16 = 0
+                while offset < data.endIndex {
+                    let end = min(offset + payloadSize, data.endIndex)
+                    var datagram = Data(capacity: 10 + end - offset)
+                    withUnsafeBytes(of: fid.bigEndian) { datagram.append(contentsOf: $0) }
+                    withUnsafeBytes(of: idx.bigEndian) { datagram.append(contentsOf: $0) }
+                    withUnsafeBytes(of: UInt16(total).bigEndian) { datagram.append(contentsOf: $0) }
+                    datagram.append(flags)
+                    datagram.append(UInt8(tile))
+                    datagram.append(contentsOf: data[offset..<end])
+                    conn.send(content: datagram, completion: .idempotent)
+                    offset = end
+                    idx &+= 1
+                }
+            }
+            self.updateStats(bytes: data.count, frameAgeNs: DispatchTime.now().uptimeNanoseconds - timestamp,
+                             countFrame: self.countsAsNewFrame(group))
+        }
+    }
+
+    /// frameQueue only. Strips of one capture count once, matching the tablet's
+    /// counter (it showed about 55 while this showed about 210 for 4 strips).
+    private func countsAsNewFrame(_ group: TileFrameGroup) -> Bool {
+        guard group.id != lastCountedTileGroup else { return false }
+        lastCountedTileGroup = group.id
+        return true
+    }
+
+    /// frameQueue only. TCP cannot lose a strip, but a slow receiver backs it up.
+    private func sendTileFrameTCP(tile: Int, data: Data, timestamp: UInt64, isKeyframe: Bool, countFrame: Bool) {
+        guard connectionReady, let connection else {
+            tileTcpBroken.insert(tile)
+            return
+        }
+        if !isKeyframe, tileTcpBroken.contains(tile) || tileTcpInFlight >= maxTileTcpInFlight {
+            droppedFrames += 1
+            tileTcpBroken.insert(tile)
+            // Throttled: the encoder spaces strip IDRs anyway, and on a still
+            // screen a request may be all that ever brings one.
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now - (tileTcpKeyframeRequestNs[tile] ?? 0) >= 250_000_000 {
+                tileTcpKeyframeRequestNs[tile] = now
+                onTileKeyframeRequested?(tile)
+            }
+            return
+        }
+        tileTcpBroken.remove(tile)
+        tileTcpInFlight += 1
+        var header = Data([WireMessage.tileFrame, UInt8(tile), isKeyframe ? 1 : 0])
+        appendFrameSize(data.count, to: &header)
+        let generation = sendGeneration
+        connection.batch {
+            connection.send(content: header, completion: .contentProcessed { _ in })
+            connection.send(content: data, completion: .contentProcessed { [weak self] _ in
+                self?.frameQueue.async { [weak self] in
+                    guard let self, self.sendGeneration == generation else { return }
+                    self.tileTcpInFlight = max(0, self.tileTcpInFlight - 1)
+                }
+            })
+        }
+        updateStats(bytes: data.count, frameAgeNs: DispatchTime.now().uptimeNanoseconds - timestamp, countFrame: countFrame)
     }
 
     /// Fragment one encoded frame into ≤1200-byte datagrams and submit it
@@ -292,6 +550,8 @@ class StreamingServer {
         let payloadSize = Self.udpPayloadSize
         let total = (frame.data.count + payloadSize - 1) / payloadSize
         guard total > 0, total <= Int(UInt16.max) else { return }
+        udpInFlightFrames += 1
+        let generation = sendGeneration
 
         conn.batch {
             var offset = 0
@@ -305,9 +565,24 @@ class StreamingServer {
                 datagram.append(frame.isKeyframe ? 1 : 0)
                 datagram.append(0) // reserved
                 datagram.append(contentsOf: frame.data[offset..<end])
-                // Duplicate delivery is harmless (the client de-duplicates by
-                // fragment index), so no per-datagram completion closure is needed.
-                conn.send(content: datagram, completion: .idempotent)
+                if Int(idx) == total - 1 {
+                    // Completion bounds local submission, not remote delivery.
+                    // One completion per frame avoids per-packet callback overhead.
+                    conn.send(content: datagram, completion: .contentProcessed { [weak self, weak conn] error in
+                        guard let self, let conn else { return }
+                        self.frameQueue.async {
+                            guard self.sendGeneration == generation, self.udpConnection === conn else { return }
+                            self.udpInFlightFrames = max(0, self.udpInFlightFrames - 1)
+                            self.refreshCaptureGate()
+                        }
+                        if error != nil { self.networkQueue.async {
+                            guard self.udpConnection === conn else { return }
+                            self.fallbackFromUDP(reason: "UDP send failed")
+                        } }
+                    })
+                } else {
+                    conn.send(content: datagram, completion: .idempotent)
+                }
                 offset = end
                 idx &+= 1
             }
@@ -326,6 +601,10 @@ class StreamingServer {
         // compatible Wi-Fi networks.
         params.serviceClass = serviceClass
 
+        // Accept clients on Apple peer-to-peer Wi-Fi. This only allows inbound
+        // connections: nothing is advertised here, so it doesn't start AWDL.
+        params.includePeerToPeer = true
+
         // Optimize TCP for low-latency streaming/control.
         if let tcpOptions = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcpOptions.noDelay = true
@@ -335,27 +614,120 @@ class StreamingServer {
     }
 
     private func handleConnection(_ newConnection: NWConnection) {
-        debugLog("New connection incoming...")
+        debugLog("[\(self.diagnosticLabel)] New connection incoming from \(newConnection.endpoint)...")
+        guard !isStopped else { newConnection.cancel(); return }
+        let acceptedAtNs = DispatchTime.now().uptimeNanoseconds
+
+        if newConnection.endpoint.isLoopback {
+            admitLoopbackConnection(newConnection, acceptedAtNs: acceptedAtNs)
+            return
+        }
+
+        activateConnection(newConnection, acceptedAtNs: acceptedAtNs)
+    }
+
+    private func admitLoopbackConnection(_ candidate: NWConnection, acceptedAtNs: UInt64) {
+        let id = UUID()
+        var didSendConfig = false
+        pendingLoopbackConnections[id] = candidate
+        candidate.stateUpdateHandler = { [weak self, weak candidate] state in
+            guard let self, let candidate, self.pendingLoopbackConnections[id] === candidate else { return }
+            switch state {
+            case .ready:
+                // Real current clients advertise capabilities immediately.
+                // Legacy clients send nothing until their display config.
+                candidate.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak candidate] data, _, complete, error in
+                    guard let self, let candidate else { return }
+                    // The legacy admission timer may have promoted this socket
+                    // while its first read was still pending. Preserve that read.
+                    if self.connection === candidate, self.pendingLoopbackConnections[id] == nil {
+                        if let data, !data.isEmpty {
+                            self.inputBuffer.append(data)
+                            self.processInputBuffer(connection: candidate)
+                        }
+                        return
+                    }
+                    guard self.pendingLoopbackConnections[id] === candidate else { return }
+                    if complete || error != nil {
+                        self.pendingLoopbackConnections.removeValue(forKey: id)
+                        candidate.cancel()
+                    } else if let data, !data.isEmpty {
+                        self.pendingLoopbackConnections.removeValue(forKey: id)
+                        self.activateConnection(candidate, acceptedAtNs: acceptedAtNs,
+                                                initialInput: data, configAlreadySent: didSendConfig)
+                    }
+                }
+
+                // The deployed checklist waits 200ms for a config byte. Reply
+                // within that window, but do not start capture or replace a
+                // real client until the socket proves it is a stream client.
+                self.networkQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self, weak candidate] in
+                    guard let self, let candidate, self.pendingLoopbackConnections[id] === candidate else { return }
+                    var reply = Data([WireMessage.displayConfig])
+                    for value in [self.displayWidth, self.displayHeight, self.rotation] {
+                        reply.append(contentsOf: withUnsafeBytes(of: Int32(value).bigEndian) { Data($0) })
+                    }
+                    didSendConfig = true
+                    candidate.send(content: reply, completion: .contentProcessed { _ in })
+                }
+
+                // A legacy stream client stays connected after the config;
+                // the checklist closes as soon as it reads the first byte.
+                self.networkQueue.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self, weak candidate] in
+                    guard let self, let candidate, self.pendingLoopbackConnections[id] === candidate else { return }
+                    self.pendingLoopbackConnections.removeValue(forKey: id)
+                    self.activateConnection(candidate, acceptedAtNs: acceptedAtNs,
+                                            configAlreadySent: didSendConfig)
+                }
+            case .failed, .cancelled:
+                self.pendingLoopbackConnections.removeValue(forKey: id)
+            default:
+                break
+            }
+        }
+        candidate.start(queue: networkQueue)
+    }
+
+    private func activateConnection(_ newConnection: NWConnection, acceptedAtNs: UInt64,
+                                    initialInput: Data = Data(), configAlreadySent: Bool = false) {
+        debugLog("[\(self.diagnosticLabel)] Activating stream connection (loopback=\(newConnection.endpoint.isLoopback))")
 
         // Clean up old connection properly
         if let oldConnection = connection {
             isReceiving = false
             oldConnection.cancel()
         }
-        if let oldControl = controlConnection {
+        // Android starts its control socket while the video socket is still
+        // being admitted. Preserve a control connection accepted *after* this
+        // video socket; it belongs to the new session, not the previous one.
+        if let oldControl = controlConnection, controlConnectionAcceptedAtNs < acceptedAtNs {
             isControlReceiving = false
             oldControl.cancel()
+            controlConnection = nil
         }
 
         connectionReady = false
+        // A delayed capability advertisement can arrive after the provisional
+        // config. Re-send the negotiated config after those capabilities so
+        // codec/bit-depth announcements still precede decoder setup.
+        earlyDisplayConfigSent = configAlreadySent && initialInput.isEmpty
         clientSupportsFrameMetadata = false
+        extensionRequested = false
+        extensionAnswered = false
+        extensionCapabilitiesReceived = false
+        decoderWidth = nil
+        decoderHeight = nil
         clientIsAvcOnly = false
+        clientSupportsMain10 = false
+        clientBitDepthNegotiation = false
+        selectedBitDepth = 8
         clientSupportsTargetFps = false
         clientSupportsRenderSize = false
         clientRenderWidth = nil
         clientRenderHeight = nil
         renderSizeNegotiationTimedOut = false
         startupPreparationInProgress = false
+        capabilityRevision = 0
         startupCodecSent = false
         activeStreamReconfigurationInProgress = false
         // New TCP session: drop any previous UDP path. The (re)connecting
@@ -363,45 +735,84 @@ class StreamingServer {
         udpConnection?.cancel()
         udpConnection = nil
         udpFrameId = 0
+        udpInFlightFrames = 0
+        udpLeaseTimer?.cancel(); udpLeaseTimer = nil
+        udpSessionToken = WirelessAuth.generateToken()
+        udpV2Allowed = false; udpV2Disabled = false; udpLastHelloNs = 0
+        clientSupportsTiles = false
+        clientSyncsTiles = false
+        clientAcceptsTcpTiles = false
         frameQueue.async { [weak self] in
             guard let self else { return }
             self.udpActive = false
+            self.updateTileMode(notify: false)
+            self.captureGate.update(tcpFrames: 0, pending: false, udp: false)
             self.statsRateWindow.reset()
             self.totalFrameAgeNs = 0
             self.profiledFrameCount = 0
         }
         waitingForSyncFrame = true
         sendGeneration &+= 1
+        udpInFlightFrames = 0
         sendInFlightCount = 0
+        tileTcpInFlight = 0
+        tileTcpBroken.removeAll()
+        tileTcpKeyframeRequestNs.removeAll()
         pendingFrame = nil
         lastSyncRecoveryRequestNs = 0
         inputBuffer.removeAll(keepingCapacity: true)
-        controlInputBuffer.removeAll(keepingCapacity: true)
+        if controlConnection == nil { controlInputBuffer.removeAll(keepingCapacity: true) }
         connection = newConnection
-        controlConnection = nil
         droppedFrames = 0
 
-        connection?.stateUpdateHandler = { [weak self] state in
-            debugLog("Connection state: \(state)")
+        connection?.stateUpdateHandler = { [weak self, diagnosticLabel = diagnosticLabel] state in
+            debugLog("[\(diagnosticLabel)] Connection state: \(state)")
             switch state {
             case .ready:
                 self?.onConnectionReady(newConnection)
             case .failed(let error):
-                debugLog("Connection failed: \(error)")
-                if self?.connection === newConnection {
-                    self?.onClientDisconnected?()
-                }
+                debugLog("[\(diagnosticLabel)] Connection failed: \(error)")
+                self?.endVideoConnection(newConnection)
             case .cancelled:
-                debugLog("Connection cancelled")
-                if self?.connection === newConnection {
-                    self?.onClientDisconnected?()
-                }
+                debugLog("[\(diagnosticLabel)] Connection cancelled")
+                self?.endVideoConnection(newConnection)
             default:
                 break
             }
         }
 
-        connection?.start(queue: networkQueue)
+        if case .setup = newConnection.state {
+            newConnection.start(queue: networkQueue)
+        } else {
+            onConnectionReady(newConnection)
+        }
+        if !initialInput.isEmpty {
+            networkQueue.async { [weak self, weak newConnection] in
+                guard let self, let newConnection, self.connection === newConnection else { return }
+                self.inputBuffer.append(initialInput)
+                self.processInputBuffer(connection: newConnection)
+            }
+        }
+    }
+
+    /// Invalidate identity before delivering disconnect. Delayed startup work
+    /// must not resurrect a cancelled connection or announce it twice.
+    private func endVideoConnection(_ ended: NWConnection) {
+        guard connection === ended else { return }
+        connection = nil
+        connectionReady = false
+        startupPreparationInProgress = false
+        isReceiving = false
+        udpLeaseTimer?.cancel(); udpLeaseTimer = nil
+        let oldUDP = udpConnection; udpConnection = nil; oldUDP?.cancel()
+        frameQueue.async { [weak self] in
+            guard let self, self.connection == nil else { return }
+            self.udpActive = false; self.udpInFlightFrames = 0
+            self.updateTileMode(notify: false)
+            self.pendingFrame = nil
+            self.refreshCaptureGate()
+        }
+        onClientDisconnected?()
     }
 
     private func handleControlConnection(_ newConnection: NWConnection) {
@@ -413,6 +824,7 @@ class StreamingServer {
         }
 
         controlConnection = newConnection
+        controlConnectionAcceptedAtNs = DispatchTime.now().uptimeNanoseconds
         controlInputBuffer.removeAll(keepingCapacity: true)
 
         newConnection.stateUpdateHandler = { [weak self] state in
@@ -486,9 +898,23 @@ class StreamingServer {
         }
     }
 
+    // Capabilities may arrive after the legacy timeout, or during asynchronous
+    // encoder preparation. Pause provisionally and discard stale preparation
+    // results; never freeze the first fallback size for the whole connection.
+    private func capabilitiesChanged() {
+        capabilityRevision &+= 1
+        if connectionReady {
+            earlyDisplayConfigSent = false
+            _ = beginStreamReconfiguration()
+            debugLog("Late client capabilities — renegotiating stream")
+        }
+    }
+
     private func finishProtocolStartup(on conn: NWConnection) {
         guard connection === conn, !isStopped, !connectionReady,
               !startupPreparationInProgress else { return }
+
+        if extensionRequested && !extensionAnswered { return }
 
         // A capable client answers immediately after receiving type 14. Hold
         // display config until then, with a bounded fallback for broken peers.
@@ -510,17 +936,29 @@ class StreamingServer {
         }
 
         startupPreparationInProgress = true
+        let revision = capabilityRevision
         if let prepare = onStreamPreparationRequested {
-            prepare(codec, clientRenderWidth, clientRenderHeight) { [weak self, weak conn] width, height in
+            let limits = StreamExtension.intersect(rendererWidth: clientRenderWidth, rendererHeight: clientRenderHeight,
+                                                   decoderWidth: decoderWidth, decoderHeight: decoderHeight)
+            let width = limits.0
+            let height = limits.1
+            let tenBit = clientSupportsMain10 && codec == .hevc && !Self.prefersEightBit
+            prepare(codec, tenBit ? 10 : 8, width, height) { [weak self, weak conn] width, height, depth in
                 guard let self, let conn else { return }
                 self.networkQueue.async {
                     guard self.connection === conn, !self.isStopped, !self.connectionReady else { return }
                     self.startupPreparationInProgress = false
+                    guard revision == self.capabilityRevision else {
+                        self.finishProtocolStartup(on: conn)
+                        return
+                    }
                     guard width > 0, height > 0 else {
                         debugLog("Negotiated stream preparation failed — closing client")
                         conn.cancel()
                         return
                     }
+                    self.selectedBitDepth = depth
+                    self.activeStreamReconfigurationInProgress = false
                     self.setDisplaySize(width: width, height: height, rotation: self.rotation)
                     self.completeProtocolStartup(on: conn, codec: codec)
                 }
@@ -530,6 +968,18 @@ class StreamingServer {
             onCodecNegotiated?(codec)
             startupPreparationInProgress = false
             completeProtocolStartup(on: conn, codec: codec)
+        }
+    }
+
+    /// One-way downgrade per connection. Never retry a failing Main10 decoder
+    /// in a loop; a new connection can probe again.
+    func requestEightBitFallback() {
+        networkQueue.async { [weak self] in
+            guard let self, self.clientSupportsMain10,
+                  let connection = self.connection, self.connectionReady else { return }
+            self.clientSupportsMain10 = false
+            self.beginStreamReconfiguration()
+            self.finishProtocolStartup(on: connection)
         }
     }
 
@@ -544,9 +994,18 @@ class StreamingServer {
             debugLog("Sent targetFps: \(fps)")
         }
 
+        if clientBitDepthNegotiation {
+            conn.send(content: Data([WireMessage.bitDepthSelected, UInt8(selectedBitDepth)]), completion: .contentProcessed { _ in })
+            debugLog("Sent bitDepthSelected: \(selectedBitDepth)")
+        }
         debugLog("Client connected - sending display config first")
-        sendDisplaySize()
+        if !earlyDisplayConfigSent {
+            sendDisplaySize()
+        } else {
+            debugLog("Client already received display config during USB admission")
+        }
         connectionReady = true
+        frameQueue.async { [weak self] in self?.updateTileMode() }
         debugLog(
             "Connection ready for frames (metadata=\(clientSupportsFrameMetadata ? "on" : "off"), " +
                 "codec=\(codec), clientRender=\(clientRenderWidth ?? 0)x\(clientRenderHeight ?? 0), " +
@@ -630,6 +1089,10 @@ class StreamingServer {
         })
     }
 
+    func hasDisplaySize(width: Int, height: Int, rotation: Int) -> Bool {
+        displayWidth == width && displayHeight == height && self.rotation == rotation
+    }
+
     func setDisplaySize(width: Int, height: Int, rotation: Int = 0) {
         displayWidth = width
         displayHeight = height
@@ -646,7 +1109,9 @@ class StreamingServer {
         waitingForSyncFrame = true
         pendingFrame = nil
         sendGeneration &+= 1
+        udpInFlightFrames = 0
         sendInFlightCount = 0
+        captureGate.update(tcpFrames: 0, pending: false, udp: false)
         debugLog("Paused video for negotiated stream reconfiguration")
         return true
     }
@@ -662,7 +1127,14 @@ class StreamingServer {
     /// Publish a profile-driven size change only after capture and encoder have
     /// switched. The Android client will rebuild MediaCodec before accepting
     /// the new keyframe.
-    func updateDisplaySize(width: Int, height: Int, rotation: Int = 0) {
+    func updateDisplaySize(width: Int, height: Int, rotation: Int = 0, bitDepth: Int? = nil) {
+        if let bitDepth, bitDepth != selectedBitDepth {
+            selectedBitDepth = bitDepth
+            if clientBitDepthNegotiation {
+                connection?.send(content: Data([WireMessage.bitDepthSelected, UInt8(bitDepth)]),
+                    completion: .contentProcessed { _ in })
+            }
+        }
         setDisplaySize(width: width, height: height, rotation: rotation)
         if activeStreamReconfigurationInProgress {
             activeStreamReconfigurationInProgress = false
@@ -718,11 +1190,17 @@ class StreamingServer {
         }
 
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self] data, _, isComplete, error in
-            guard let self = self, self.isReceiving, !self.isStopped else { return }
+            guard let self = self, self.connection === connection,
+                  self.isReceiving, !self.isStopped else { return }
 
             if error != nil || isComplete {
                 self.isReceiving = false
                 self.inputBuffer.removeAll(keepingCapacity: true)
+                // EOF need not transition NWConnection out of .ready. Cancel
+                // explicitly so the disconnect callback parks capture even
+                // when UDP video would otherwise continue indefinitely.
+                self.endVideoConnection(connection)
+                connection.cancel()
                 return
             }
 
@@ -867,7 +1345,14 @@ class StreamingServer {
                 var pong = Data(capacity: 9)
                 pong.append(WireMessage.pong) // Type: Pong
                 pong.append(clientTimestamp)
-                connection.send(content: pong, completion: .contentProcessed { _ in })
+                let response = pong
+                // Video headers and payloads are separate sends on frameQueue.
+                // A fallback pong on another queue could land between them and
+                // make Android interpret a payload byte as a message type.
+                frameQueue.async { [weak self, weak connection] in
+                    guard let self, let connection, self.connection === connection else { return }
+                    connection.send(content: response, completion: .contentProcessed { _ in })
+                }
 
             case WireMessage.keyframeRequest:
                 // Keyframe request from Android decoder. The client sends a
@@ -878,15 +1363,112 @@ class StreamingServer {
                 consumeInputBytes(2)
                 onKeyframeRequested?((flags & 1) != 0)
 
+            case 19:
+                consumeInputBytes(1)
+                if !extensionRequested {
+                    capabilitiesChanged()
+                    extensionRequested = true
+                    if let hello = StreamExtension.encode(["version": 1, "kind": "hello", "fps": targetFps, "width": displayWidth, "height": displayHeight,
+                        "udpVideo": 2, "udpPort": Int(udpPort), "udpToken": udpSessionToken.base64EncodedString(),
+                        "tiles": TileEncoder.maxStripCount]) {
+                        connection.send(content: hello, completion: .contentProcessed { _ in })
+                    }
+                    networkQueue.asyncAfter(deadline: .now() + .milliseconds(750)) { [weak self, weak connection] in
+                        guard let self, let connection, self.connection === connection,
+                              !self.extensionAnswered else { return }
+                        self.extensionAnswered = true
+                        debugLog("Extension capability timeout; using legacy negotiation")
+                        self.finishProtocolStartup(on: connection)
+                    }
+                }
+
+            case 20:
+                guard extensionRequested else { connection.cancel(); return }
+                guard inputBuffer.count >= 7 else { return }
+                guard Data(inputBuffer.dropFirst().prefix(4)) == StreamExtension.magic else {
+                    connection.cancel(); return
+                }
+                let count = Int(inputByte(at: 5)) * 256 + Int(inputByte(at: 6))
+                guard (1...4096).contains(count) else { connection.cancel(); return }
+                guard inputBuffer.count >= 7 + count else { return }
+                let object = StreamExtension.decodeBody(Data(inputBuffer.dropFirst(7).prefix(count)))
+                consumeInputBytes(7 + count)
+                if let object {
+                    switch object["kind"] as? String {
+                    case "capabilities":
+                        if !extensionCapabilitiesReceived {
+                            extensionCapabilitiesReceived = true
+                            capabilitiesChanged()
+                            extensionAnswered = true
+                            udpV2Allowed = object["udpVideo"] as? Int == 2
+                            // Any UDP receiver (v2 iPad or legacy-hello Android) may opt in.
+                            clientSupportsTiles = object["tiles"] as? Int == TileEncoder.maxStripCount
+                            clientSyncsTiles = object["tileSync"] as? Int == 1
+                            clientAcceptsTcpTiles = object["tileTcp"] as? Int == 1
+                            if let w = object["decodeWidth"] as? Int, let h = object["decodeHeight"] as? Int,
+                               (320...16384).contains(w), (320...16384).contains(h) {
+                                decoderWidth = w; decoderHeight = h
+                                debugLog("Declared decoder limit at \(targetFps)fps: \(w)x\(h); not a throughput measurement")
+                            }
+                            if let id = object["deviceID"] as? String, UUID(uuidString: id) != nil {
+                                onDeviceIdentified?(id)
+                            }
+                            finishProtocolStartup(on: connection)
+                        }
+                    case "tileKeyframe":
+                        if let tile = object["tile"] as? Int, (0..<TileEncoder.maxStripCount).contains(tile) {
+                            onTileKeyframeRequested?(tile)
+                        }
+                    case "transport":
+                        if object["mode"] as? String == "tcp", udpV2Allowed {
+                            udpV2Disabled = true
+                            fallbackFromUDP(reason: "receiver requested reliable fallback")
+                        }
+                    case "telemetry":
+                        if connectionReady, let feedback = ReceiverFeedback(object) {
+                            debugLog("Receiver[\(diagnosticLabel)]: decoded=\(feedback.decodedFPS)fps age=\(feedback.decodeAgeMs)ms pending=\(feedback.pending)")
+                            debugLog("Transport[\(diagnosticLabel)]: mode=\(feedback.transport) packets=\(feedback.packets) missing=\(feedback.missingFragments) losses=\(feedback.lossEvents) assemblyMs=\(feedback.assemblyMs) assemblyMaxMs=\(feedback.assemblyMaxMs) decodeDrops=\(feedback.decodeQueueDrops) presentationStage=\(feedback.presentationStage) presentationFps=\(feedback.presentationFPS) presentationJitterMs=\(feedback.presentationJitterMs)")
+                            if let stages = ReceiverStageTimings(object) {
+                                debugLog(String(format: "Stages[%@]: n=%d total=%.1fms max=%.1fms decode=%.1f gate=%.1f mainQueue=%.1f drawWait=%.1f drawable=%.1f render=%.1f present=%.1f ping=%@ groups=%d/%d partial",
+                                                diagnosticLabel, stages.count, stages.totalMs, stages.totalMaxMs, stages.decodeMs, stages.gateMs, stages.mainQueueMs,
+                                                stages.drawWaitMs, stages.drawableMs, stages.renderMs, stages.presentMs,
+                                                stages.pingMs.map { String(format: "%.1f", $0) } ?? "?",
+                                                stages.groupsPartial, stages.groupsComplete + stages.groupsPartial))
+                            }
+                            // Android only: why strips were given up, and its Wi-Fi lock.
+                            if let wifiLock = object["wifiLock"] as? String {
+                                func count(_ key: String) -> Int { object[key] as? Int ?? 0 }
+                                debugLog("LossReasons[\(diagnosticLabel)]: gapWaited=\(count("lossGapWaited")) gapSkipped=\(count("lossGapSkipped")) deadline=\(count("lossDeadline")) other=\(count("lossOther")) lateFragments=\(count("lateFragments")) deadlineMs=\(count("udpDeadlineMs")) decoderOverflow=\(count("recoverOverflow")) decodeErrors=\(count("recoverDecodeError")) wifiLock=\(wifiLock.prefix(32))")
+                            }
+                            onReceiverTelemetry?(feedback.decodedFPS, feedback.decodeAgeMs, feedback.pending)
+                            onReceiverFeedback?(feedback)
+                        }
+                    default: break
+                    }
+                }
+
             case WireMessage.clientSupportsFrameMetadata:
                 // One-byte opt-in from newer clients. Keeping this payload-free
                 // lets older hosts safely ignore it without misaligning input.
                 consumeInputBytes(1)
                 if !clientSupportsFrameMetadata {
+                    capabilitiesChanged()
                     clientSupportsFrameMetadata = true
                     debugLog("Client supports video frame metadata")
                 }
                 finishProtocolStartup(on: connection)
+
+            case WireMessage.clientMain10:
+                consumeInputBytes(1)
+                if !clientBitDepthNegotiation {
+                    capabilitiesChanged()
+                    clientBitDepthNegotiation = true
+                    clientSupportsMain10 = true
+                }
+
+            case WireMessage.clientNeedsEightBit:
+                consumeInputBytes(1)
+                requestEightBitFallback()
 
             case WireMessage.clientAvcOnly:
                 // Payload-free opt-in (same convention as type 8): the client
@@ -894,6 +1476,7 @@ class StreamingServer {
                 // BEFORE type 8, so it lands before finishProtocolStartup runs.
                 consumeInputBytes(1)
                 if !clientIsAvcOnly {
+                    capabilitiesChanged()
                     clientIsAvcOnly = true
                     debugLog("Client is AVC-only — will negotiate H.264")
                 }
@@ -903,6 +1486,7 @@ class StreamingServer {
                 // as its render target. Sent BEFORE type 8 (like type 9).
                 consumeInputBytes(1)
                 if !clientSupportsTargetFps {
+                    capabilitiesChanged()
                     clientSupportsTargetFps = true
                     debugLog("Client supports target fps")
                 }
@@ -910,6 +1494,7 @@ class StreamingServer {
             case WireMessage.clientSupportsRenderSize:
                 consumeInputBytes(1)
                 if !clientSupportsRenderSize {
+                    capabilitiesChanged()
                     clientSupportsRenderSize = true
                     debugLog("Client supports render-size negotiation")
                     connection.send(
@@ -941,6 +1526,7 @@ class StreamingServer {
                 }
                 consumeInputBytes(9)
                 if (320...16_384).contains(width), (320...16_384).contains(height) {
+                    if clientRenderWidth != width || clientRenderHeight != height { capabilitiesChanged() }
                     clientRenderWidth = width
                     clientRenderHeight = height
                     debugLog("Client renderer: \(width)x\(height)")
@@ -997,15 +1583,19 @@ class StreamingServer {
     func sendFrame(_ data: Data, timestamp: UInt64, isKeyframe: Bool = false) {
         frameQueue.async { [weak self] in
             guard let self = self else { return }
+            defer { self.refreshCaptureGate() }
             guard self.connection != nil, !self.isStopped, self.connectionReady else { return }
 
+            // Tile mode: strips go through sendTileFrame; a stray full frame
+            // from the paused full-frame encoder must not reach the receiver.
+            if self.tileModeActive { return }
             let frame = PendingFrame(data: data, timestamp: timestamp, isKeyframe: isKeyframe)
 
             // With short-GOP encoding, a fresh client must start on a keyframe —
             // sending P-frames before the first IDR would feed garbage to its decoder.
             if self.waitingForSyncFrame {
                 guard frame.isKeyframe else {
-                    self.droppedFrames += 1
+                    self.enterSyncRecovery(reason: "waiting for sync frame")
                     return
                 }
                 self.waitingForSyncFrame = false
@@ -1021,6 +1611,10 @@ class StreamingServer {
             // Wireless with a negotiated UDP path: fire-and-forget datagrams,
             // no in-flight window (there is nothing to queue behind).
             if self.udpActive, let udp = self.udpConnection {
+                guard self.udpInFlightFrames < 2 else {
+                    self.enterSyncRecovery(reason: "UDP submission backlog")
+                    return
+                }
                 self.sendFrameUdp(frame, over: udp)
                 return
             }
@@ -1031,12 +1625,16 @@ class StreamingServer {
             // trails until the next keyframe. If we must drop, force a keyframe
             // and wait for it instead.
             if self.sendInFlightCount >= self.maxSendInFlightFrames {
+                self.timing.record("sendCapacityHit")
+                self.timing.record("pendingBytes", value: UInt64(self.pendingFrame?.data.count ?? 0))
                 if frame.isKeyframe {
                     self.pendingFrame = frame
                 } else if self.pendingFrame == nil {
                     self.pendingFrame = frame
                 } else if self.pendingFrame?.isKeyframe == true {
-                    self.droppedFrames += 1
+                    // Dropping this P-frame breaks the references of later
+                    // P-frames even if the pending IDR is eventually sent.
+                    self.enterSyncRecovery(reason: "reference dropped behind queued keyframe")
                 } else {
                     self.enterSyncRecovery(reason: "encoded send backlog")
                 }
@@ -1055,6 +1653,10 @@ class StreamingServer {
         }
 
         sendInFlightCount += 1
+        timing.record("inFlight", value: UInt64(sendInFlightCount))
+        timing.record("pending", value: pendingFrame == nil ? 0 : 1)
+        timing.record("pendingBytes", value: UInt64(pendingFrame?.data.count ?? 0))
+        let sendStart = DispatchTime.now().uptimeNanoseconds
         let generation = sendGeneration
         let header = makeFrameHeader(payloadSize: frame.data.count, timestamp: frame.timestamp, isKeyframe: frame.isKeyframe)
 
@@ -1066,8 +1668,13 @@ class StreamingServer {
             connection.send(content: header, completion: .contentProcessed { _ in })
             connection.send(content: frame.data, completion: .contentProcessed { [weak self] error in
                 guard let self = self else { return }
+                let completedAt = DispatchTime.now().uptimeNanoseconds
                 self.frameQueue.async {
                     guard self.sendGeneration == generation else { return }
+                    defer { self.refreshCaptureGate() }
+                    self.timing.record("contentProcessedNs", value: completedAt - sendStart)
+                    self.timing.record("completionQueueWaitNs", value: DispatchTime.now().uptimeNanoseconds - completedAt)
+                    self.timing.record(error == nil ? "sendCompleted" : "sendError")
 
                     self.sendInFlightCount = max(0, self.sendInFlightCount - 1)
 
@@ -1080,7 +1687,11 @@ class StreamingServer {
                        self.connectionReady,
                        self.sendInFlightCount < self.maxSendInFlightFrames {
                         self.pendingFrame = nil
-                        self.sendQueuedFrame(next)
+                        if DispatchTime.now().uptimeNanoseconds - next.timestamp > self.maxNonKeyframeSendAgeNs {
+                            self.enterSyncRecovery(reason: "queued frame expired")
+                        } else {
+                            self.sendQueuedFrame(next)
+                        }
                     }
                 }
             })
@@ -1102,7 +1713,7 @@ class StreamingServer {
         let now = DispatchTime.now().uptimeNanoseconds
         if now - lastSyncRecoveryRequestNs >= syncRecoveryRequestIntervalNs {
             lastSyncRecoveryRequestNs = now
-            debugLog("Entering sync recovery: \(reason) — requesting keyframe")
+            debugLog("Sync[\(diagnosticLabel)]: \(reason) — requesting keyframe")
             onKeyframeRequested?(true)
         }
     }
@@ -1136,7 +1747,7 @@ class StreamingServer {
     private var totalFrameAgeNs: UInt64 = 0
     private var profiledFrameCount: UInt64 = 0
 
-    private func updateStats(bytes: Int, frameAgeNs: UInt64 = 0) {
+    private func updateStats(bytes: Int, frameAgeNs: UInt64 = 0, countFrame: Bool = true) {
         if frameAgeNs > 0 {
             totalFrameAgeNs += frameAgeNs
             profiledFrameCount += 1
@@ -1144,13 +1755,13 @@ class StreamingServer {
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
 
-        if let sample = statsRateWindow.record(bytes: bytes, nowNs: nowNs) {
+        if let sample = statsRateWindow.record(bytes: bytes, nowNs: nowNs, countFrame: countFrame) {
             onStats?(sample.fps, sample.mbps)
 
             // Log pipeline latency profile
             if profiledFrameCount > 0 {
                 let avgAgeMs = Double(totalFrameAgeNs) / Double(profiledFrameCount) / 1_000_000.0
-                debugLog("Pipeline: \(String(format: "%.1f", sample.fps))fps, \(String(format: "%.1f", sample.mbps))Mbps, avg frame age: \(String(format: "%.1f", avgAgeMs))ms, dropped: \(droppedFrames)")
+                debugLog("Pipeline[\(diagnosticLabel)]: \(String(format: "%.1f", sample.fps))fps, \(String(format: "%.1f", sample.mbps))Mbps, avg frame age: \(String(format: "%.1f", avgAgeMs))ms, dropped: \(droppedFrames)")
             }
 
             droppedFrames = 0
@@ -1161,6 +1772,10 @@ class StreamingServer {
 
     func stop() {
         isStopped = true
+        networkQueue.sync {
+            for pending in pendingLoopbackConnections.values { pending.cancel() }
+            pendingLoopbackConnections.removeAll()
+        }
         isReceiving = false
         isControlReceiving = false
         // Wait for pending operations before cancelling
@@ -1170,10 +1785,12 @@ class StreamingServer {
 
         connection?.cancel()
         controlConnection?.cancel()
-        listener?.cancel()
-        controlListener?.cancel()
+        // Through the tracker: the next start() waits until these ports are free.
+        ListenerReleaseTracker.cancel(listener)
+        ListenerReleaseTracker.cancel(controlListener)
         udpConnection?.cancel()
-        udpListener?.cancel()
+        udpLeaseTimer?.cancel(); udpLeaseTimer = nil
+        ListenerReleaseTracker.cancel(udpListener)
         connection = nil
         controlConnection = nil
         listener = nil
@@ -1182,6 +1799,7 @@ class StreamingServer {
         udpListener = nil
         udpActive = false
         sendGeneration &+= 1
+        udpInFlightFrames = 0
         sendInFlightCount = 0
         pendingFrame = nil
         lastSyncRecoveryRequestNs = 0

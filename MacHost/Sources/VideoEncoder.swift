@@ -4,6 +4,21 @@ import CoreMedia
 import os
 
 class VideoEncoder {
+    func recordCaptureQueueWait(_ ns: UInt64) { timing.record("captureQueueWaitNs", value: ns) }
+    private let diagnosticLabel: String
+    fileprivate let timing: PipelineTiming
+    fileprivate let framePairDiagnostic = FramePairDiagnostic()
+    private let shadowLift = ShadowLift()
+    private let processedFrameCache = ProcessedFrameCache()
+    private let shadowAmountLock = OSAllocatedUnfairLock(initialState: Optional<Double>.none)
+    var shadowLiftAmount: Double? {
+        get { shadowAmountLock.withLock { $0 } }
+        set { shadowAmountLock.withLock { $0 = newValue.map { min(1, max(0, $0)) } } }
+    }
+    private let tenBitConverter = TenBitConverter()
+    private(set) var bitDepth: Int = 8
+    var isReady: Bool { compressionSession != nil }
+    var onPipelineFailure: (() -> Void)?
     private struct EncoderState {
         var pendingForceKeyframe = false
     }
@@ -26,6 +41,16 @@ class VideoEncoder {
     private let stateLock = OSAllocatedUnfairLock(initialState: EncoderState())
     fileprivate var inFlightFrames: Int32 = 0
     private let maxInFlightFrames: Int32
+    // A scheduling hint only. encode() rechecks under the session lock.
+    var canAcceptKeepalive: Bool { OSAtomicAdd32(0, &inFlightFrames) == 0 }
+
+    private func setLatencyProperty(_ session: VTCompressionSession, key: CFString, value: CFTypeRef) -> OSStatus {
+        let status = VTSessionSetProperty(session, key: key, value: value)
+        var actual: CFTypeRef?
+        let readStatus = VTSessionCopyProperty(session, key: key, allocator: kCFAllocatorDefault, valueOut: &actual)
+        debugLog("Latency[\(diagnosticLabel)]: \(key) set=\(status), read=\(readStatus), actual=\(String(describing: actual))")
+        return status
+    }
 
     /// Serializes ALL VTCompressionSession lifecycle operations against frame
     /// submission. updateSettings() runs on the main thread (UI observers) and
@@ -36,6 +61,8 @@ class VideoEncoder {
     /// bitrate slider mid-stream). The VT output callback never takes this
     /// lock, so CompleteFrames inside the critical section cannot deadlock.
     private let sessionLock = NSLock()
+    /// What the sessions' refcon points at; outlives this encoder (see VTSessionRetirement).
+    private let callbackBox = EncoderCallbackBox<VideoEncoder>()
 
     // Per-second encoder throughput/latency instrumentation. "out" fps is the
     // encoder's actual ceiling — if it sits below the target rate while
@@ -62,14 +89,17 @@ class VideoEncoder {
             return (fps, avgMs)
         }
         if let (fps, avgMs) = report {
-            debugLog("Encoder: out=\(String(format: "%.1f", fps))fps, avgEncode=\(String(format: "%.1f", avgMs))ms")
+            debugLog("Encoder[\(diagnosticLabel)]: out=\(String(format: "%.1f", fps))fps, avgPreprocessToCallback=\(String(format: "%.1f", avgMs))ms")
         }
     }
 
-    init(width: Int, height: Int, codec: StreamCodec = .hevc, bitrateMbps: Int = 20, quality: String = "ultralow", gamingBoost: Bool = false, frameRate: Int = 60) {
+    init(width: Int, height: Int, codec: StreamCodec = .hevc, bitDepth: Int = 8, bitrateMbps: Int = 20, quality: String = "ultralow", gamingBoost: Bool = false, frameRate: Int = 60, diagnosticLabel: String = "unassigned") {
+        self.diagnosticLabel = diagnosticLabel
+        self.timing = PipelineTiming(label: diagnosticLabel + "/encoder")
         self.width = width
         self.height = height
         self.codec = codec
+        self.bitDepth = codec == .hevc && bitDepth == 10 && tenBitConverter != nil ? 10 : 8
         self.bitrateMbps = bitrateMbps
         self.quality = gamingBoost ? "ultralow" : quality
         self.gamingBoost = gamingBoost
@@ -80,12 +110,59 @@ class VideoEncoder {
         // target). Freshness is handled upstream by the latest-wins frame
         // slot, not by starving the encoder.
         self.maxInFlightFrames = frameRate >= 120 ? 4 : (frameRate >= 90 ? 3 : 2)
+        callbackBox.owner = self
         setupCompressionSession()
+        if compressionSession == nil && self.bitDepth == 10 {
+            debugLog("Main10 unavailable — falling back to 8-bit")
+            self.bitDepth = 8
+            setupCompressionSession()
+        }
+    }
+
+    private func prepareInput(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+        if bitDepth == 10 { return tenBitConverter?.convert(source) }
+        return CVPixelBufferGetPixelFormatType(source) == StreamColorPolicy.pixelFormat ? source : nil
+    }
+
+    private func processedInput(_ source: CVPixelBuffer, revision: UUID?) -> CVPixelBuffer? {
+        let amount = shadowLiftAmount ?? ShadowLiftControl.amount
+        return processedFrameCache.process(source, revision: revision, amount: amount) { source in
+            guard let prepared = prepareInput(source) else { return nil }
+            return shadowLift.process(prepared, amount: amount)
+        }
+    }
+
+    func clearProcessedFrame() {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        processedFrameCache.clear()
+    }
+
+    /// Explicit automatic mode only. Changes bitrate without draining the
+    /// encoder or resetting frame pacing, quality, resolution or reference chain.
+    @discardableResult func updateAutomaticBitrate(_ mbps: Int) -> Bool {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        guard let session = compressionSession else { return false }
+        return VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                    value: (max(5, mbps) * 1_000_000) as CFNumber) == noErr
     }
 
     func updateSettings(bitrateMbps: Int, quality: String, gamingBoost: Bool) {
         sessionLock.lock()
         defer { sessionLock.unlock() }
+
+        let newQuality = gamingBoost ? "ultralow" : quality
+        if self.quality == newQuality, self.gamingBoost == gamingBoost,
+           let session = compressionSession {
+            let rate = max(bitrateMbps, 5) * 1_000_000
+            if VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                    value: rate as CFNumber) == noErr {
+                self.bitrateMbps = bitrateMbps
+                debugLog("Encoder[\(diagnosticLabel)] bitrate updated in place: \(rate)bps")
+                return
+            }
+            debugLog("Encoder rejected live bitrate update; rebuilding session")
+        }
 
         self.bitrateMbps = bitrateMbps
         self.quality = gamingBoost ? "ultralow" : quality
@@ -94,20 +171,18 @@ class VideoEncoder {
         // Drain pending frames BEFORE invalidation. Only after CompleteFrames
         // returns have all output callbacks fired — resetting the in-flight
         // counter any earlier races the callbacks' decrements.
-        if let session = compressionSession {
-            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(session)
-            compressionSession = nil
-        }
-        if let refine = refinementSession {
-            VTCompressionSessionCompleteFrames(refine, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(refine)
-            refinementSession = nil
-            hasRefinementSession = false
-        }
+        // Retirement drains, invalidates and keeps the old sessions alive past
+        // any frame VideoToolbox still emits for them.
+        VTSessionRetirement.retire([compressionSession, refinementSession].compactMap { $0 })
+        compressionSession = nil
+        refinementSession = nil
+        hasRefinementSession = false
         inFlightFrames = 0
         setupCompressionSession()
+        if compressionSession == nil && bitDepth == 10 { onPipelineFailure?() }
     }
+
+    private(set) var sessionGeneration = 0
 
     private func setupCompressionSession() {
         var session: VTCompressionSession?
@@ -121,11 +196,14 @@ class VideoEncoder {
             width: Int32(width),
             height: Int32(height),
             codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-            encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
-            imageBufferAttributes: nil,
+            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: bitDepth == 10
+                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : StreamColorPolicy.pixelFormat,
+                kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+                kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
             compressedDataAllocator: nil,
             outputCallback: encodingOutputCallback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            refcon: callbackBox.refcon,
             compressionSessionOut: &session
         )
 
@@ -135,17 +213,22 @@ class VideoEncoder {
         }
 
         compressionSession = session
+        StreamColorPolicy.configureEncoder(session)
 
         // Ultra-low latency config for real-time streaming
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        _ = setLatencyProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         // H.264 Main profile: decodable by every AVC hardware decoder
         // (Baseline/Main/High all accept Main-constrained streams' feature
         // set we use). High adds 8x8 transform that some low-end vendor OMX
         // decoders reject — not worth the marginal gain for screen content.
         let profile: CFString = codec == .hevc
-            ? kVTProfileLevel_HEVC_Main_AutoLevel
+            ? (bitDepth == 10 ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
             : kVTProfileLevel_H264_Main_AutoLevel
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
+        guard VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile) == noErr else {
+            VTCompressionSessionInvalidate(session)
+            compressionSession = nil
+            return
+        }
 
         // Tell rate control the actual cadence so it can budget complex frames
         // without reducing encoder throughput.
@@ -159,11 +242,9 @@ class VideoEncoder {
         // but do not force the encoder to manufacture filler bytes. Strict CBR
         // made high configured rates consume the link even for simple frames;
         // send backpressure then dropped fresh frames and collapsed FPS.
-        // Lossless is the explicit firepower profile: a very high VBR ceiling
-        // prevents AverageBitRate from quantizing away detail even when the
-        // full Retina frame changes at once. VBR does not pad static frames.
-        let maximumQuality = quality == "lossless" && !gamingBoost
-        let effectiveBitrate = maximumQuality ? max(bitrateMbps, 1_000) : max(bitrateMbps, 5)
+        // Maximum quality still respects the visible user bitrate. A hidden
+        // 1 Gbps floor overloads receivers and does not undo 4:2:0 sampling.
+        let effectiveBitrate = max(bitrateMbps, 5)
         let bitrateBps = effectiveBitrate * 1_000_000
         let bitrateStatus = VTSessionSetProperty(
             session,
@@ -197,7 +278,7 @@ class VideoEncoder {
         // Never let the encoder trade throughput for power: at 90/120fps the
         // efficiency governor can quietly stretch encode time past the frame
         // budget, which surfaces as capped fps and queue-induced latency.
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
+        _ = setLatencyProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
 
         // Gaming boost = latency first: explicitly let VT shorten encode time
         // at some quality cost (complements the ultralow quality preset).
@@ -206,39 +287,54 @@ class VideoEncoder {
         }
 
         // Critical for low latency - NO frame reordering (no B-frames)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        _ = setLatencyProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
 
-        // ALWAYS zero frame delay for real-time streaming (not just gaming boost)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        // Optional property: a rejected zero must not silently leave an unlimited
+        // compression window. Try one frame if zero is unsupported; log readback.
+        let delayStatus = setLatencyProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        if delayStatus != noErr {
+            _ = setLatencyProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
+        }
+        debugLog("Latency[\(diagnosticLabel)]: freshInFlightLimit=\(maxInFlightFrames), duplicateRequiresEmpty=true")
 
         // Quality based on preset
-        var qualityValue: Float
-        if gamingBoost {
-            qualityValue = 0.62  // Low latency, but still readable for text/UI
-        } else {
-            qualityValue = switch quality {
-            case "ultralow": 0.58  // Still fast but better text readability
-            case "low": 0.65
-            case "medium": 0.8   // Sharp text for productivity
-            case "high": 0.9     // Very sharp, higher bitrate
-            // Explicit firepower mode. This is maximum-quality HEVC/H.264
-            // within the negotiated 8-bit 4:2:0 hardware profile; it is not a
-            // mathematically lossless RGB transport.
-            case "lossless": 1.0
-            default: 0.5
-            }
-        }
+        let qualityValue = Self.compressionQuality(for: quality, gamingBoost: gamingBoost)
         // The user's quality setting is authoritative — no hidden clamp.
         // High settings at 90/120fps can push hardware encode time past the
         // frame budget; the per-second encoder log makes that visible.
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: qualityValue as CFNumber)
+        let qualityStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: qualityValue as CFNumber)
+        if qualityStatus != noErr {
+            debugLog("Encoder quality setting rejected: \(qualityStatus)")
+        }
 
-        VTCompressionSessionPrepareToEncodeFrames(session)
+        guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else {
+            VTCompressionSessionInvalidate(session)
+            compressionSession = nil
+            return
+        }
 
+        sessionGeneration += 1
         setupRefinementSessionIfNeeded()
 
         let mode = gamingBoost ? "🎮 GAMING BOOST" : quality.uppercased()
-        debugLog("VideoToolbox encoder configured (\(codec == .hevc ? "H.265" : "H.264"), \(effectiveBitrate)Mbps VBR target, \(frameRate)fps, \(mode), q=\(qualityValue), refine=\(refinementSession != nil))")
+        debugLog("VideoToolbox encoder configured (\(bitDepth)-bit, \(codec == .hevc ? "H.265" : "H.264"), \(effectiveBitrate)Mbps VBR target, \(frameRate)fps, \(mode), q=\(qualityValue), refine=\(refinementSession != nil))")
+    }
+
+    static func compressionQuality(for preset: String, gamingBoost: Bool) -> Float {
+        if gamingBoost { return 0.62 }
+        return switch preset {
+        case "ultralow": 0.58
+        case "low": 0.65
+        // A generous AverageBitRate alone does not preserve subtle dark
+        // gradients when Quality still permits coarse quantization. These
+        // presets improve detail without changing the user's bitrate target
+        // or enabling the separate lossless refinement stream.
+        case "medium": 0.9
+        case "high": 0.95
+        // Highest quality within 8-bit 4:2:0, not lossless RGB transport.
+        case "lossless": 1.0
+        default: 0.5
+        }
     }
 
     /// Force the next encoded frame to be an IDR (sync) frame.
@@ -268,11 +364,14 @@ class VideoEncoder {
             width: Int32(width),
             height: Int32(height),
             codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
-            encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
-            imageBufferAttributes: nil,
+            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: bitDepth == 10
+                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : StreamColorPolicy.pixelFormat,
+                kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+                kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
             compressedDataAllocator: nil,
             outputCallback: encodingOutputCallback,
-            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            refcon: callbackBox.refcon,
             compressionSessionOut: &session
         )
         guard status == noErr, let session = session else {
@@ -280,18 +379,25 @@ class VideoEncoder {
             return
         }
 
+        StreamColorPolicy.configureEncoder(session)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         let profile: CFString = codec == .hevc
-            ? kVTProfileLevel_HEVC_Main_AutoLevel
+            ? (bitDepth == 10 ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
             : kVTProfileLevel_H264_Main_AutoLevel
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
+        guard VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile) == noErr else {
+            VTCompressionSessionInvalidate(session)
+            return
+        }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         // Every refinement frame is a standalone IDR at maximum quality. It
         // has no persistent bitrate state and cannot reduce the live session.
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 1 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 1.0 as CFNumber)
-        VTCompressionSessionPrepareToEncodeFrames(session)
+        guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else {
+            VTCompressionSessionInvalidate(session)
+            return
+        }
 
         refinementSession = session
         hasRefinementSession = true
@@ -303,8 +409,11 @@ class VideoEncoder {
     /// on the main session so the decoder's reference chain restarts cleanly
     /// when motion resumes.
     @discardableResult
-    func encodeRefinement(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime) -> Bool {
+    func encodeRefinement(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, contentRevision: UUID? = nil) -> Bool {
+        guard !CaptureOnlyDiagnostic.enabled else { return false }
+        let lockStart = DispatchTime.now().uptimeNanoseconds
         sessionLock.lock()
+        timing.record("sessionLockWaitNs", value: DispatchTime.now().uptimeNanoseconds - lockStart)
         defer { sessionLock.unlock() }
         guard let session = refinementSession else { return false }
 
@@ -315,11 +424,20 @@ class VideoEncoder {
         }
 
         let inFlight = OSAtomicAdd32(0, &inFlightFrames)
-        guard inFlight < maxInFlightFrames else { return false }
+        guard inFlight < maxInFlightFrames else { timing.record("refinementCapacitySkip"); return false }
         OSAtomicIncrement32(&inFlightFrames)
+        timing.record("inFlight", value: UInt64(inFlight + 1))
 
         let captureNanos = now
+        guard let pixelBuffer = processedInput(pixelBuffer, revision: contentRevision) else {
+            timing.record("preprocessFailure")
+            OSAtomicDecrement32(&inFlightFrames)
+            onPipelineFailure?(); return false
+        }
+        timing.record("preprocessNs", value: DispatchTime.now().uptimeNanoseconds - captureNanos)
         let refconValue = UnsafeMutableRawPointer(bitPattern: UInt(captureNanos))
+        let submitStart = DispatchTime.now().uptimeNanoseconds
+        timing.submitted(token: captureNanos, now: submitStart)
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -329,7 +447,10 @@ class VideoEncoder {
             sourceFrameRefcon: refconValue,
             infoFlagsOut: nil
         )
+        timing.record("vtSubmitCallNs", value: DispatchTime.now().uptimeNanoseconds - submitStart)
         if status != noErr {
+            timing.removeSubmission(token: captureNanos)
+            timing.record("submitError")
             OSAtomicDecrement32(&inFlightFrames)
             return false
         } else {
@@ -339,10 +460,13 @@ class VideoEncoder {
         }
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime) {
+    func encode(pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, contentRevision: UUID? = nil, isKeepalive: Bool = false) {
+        guard !CaptureOnlyDiagnostic.enabled else { return }
         // Mutual exclusion with updateSettings()/deinit: the session must not
         // be invalidated while a frame submission is in progress.
+        let lockStart = DispatchTime.now().uptimeNanoseconds
         sessionLock.lock()
+        timing.record("sessionLockWaitNs", value: DispatchTime.now().uptimeNanoseconds - lockStart)
         defer { sessionLock.unlock() }
 
         guard let session = compressionSession else { return }
@@ -350,8 +474,11 @@ class VideoEncoder {
         // VideoToolbox can accept frames faster than it can emit them. Keep the
         // encoder near-live instead of letting old frames queue internally.
         let inFlight = OSAtomicAdd32(0, &inFlightFrames)
-        guard inFlight < maxInFlightFrames else { return }
+        // A duplicate must not consume the capacity needed by arriving motion.
+        guard !isKeepalive || inFlight == 0 else { timing.record("keepaliveCapacitySkip"); return }
+        guard inFlight < maxInFlightFrames else { timing.record("frameCapacitySkip"); return }
         OSAtomicIncrement32(&inFlightFrames)
+        timing.record("inFlight", value: UInt64(inFlight + 1))
 
         let duration = CMTime(value: 1, timescale: CMTimeScale(frameRate))
 
@@ -361,17 +488,27 @@ class VideoEncoder {
         // frame, nothing to free, and the double-free failure class that
         // crashed session rebuilds is structurally impossible.
         let captureNanos = DispatchTime.now().uptimeNanoseconds
+        guard let pixelBuffer = processedInput(pixelBuffer, revision: contentRevision) else {
+            timing.record("preprocessFailure")
+            OSAtomicDecrement32(&inFlightFrames)
+            onPipelineFailure?()
+            return
+        }
+        timing.record("preprocessNs", value: DispatchTime.now().uptimeNanoseconds - captureNanos)
         let refconValue = UnsafeMutableRawPointer(bitPattern: UInt(captureNanos))
 
+        let diagnosticFrame = framePairDiagnostic.captureInput(pixelBuffer, timestamp: captureNanos)
         let shouldForceKeyframe = stateLock.withLock { state -> Bool in
             guard state.pendingForceKeyframe else { return false }
             state.pendingForceKeyframe = false
             return true
         }
-        let frameProperties: CFDictionary? = shouldForceKeyframe
+        let frameProperties: CFDictionary? = (shouldForceKeyframe || diagnosticFrame)
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
             : nil
 
+        let submitStart = DispatchTime.now().uptimeNanoseconds
+        timing.submitted(token: captureNanos, now: submitStart)
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
@@ -381,24 +518,22 @@ class VideoEncoder {
             sourceFrameRefcon: refconValue,
             infoFlagsOut: nil
         )
+        timing.record("vtSubmitCallNs", value: DispatchTime.now().uptimeNanoseconds - submitStart)
         if status != noErr {
+            timing.removeSubmission(token: captureNanos)
+            timing.record("submitError")
             OSAtomicDecrement32(&inFlightFrames)
+            framePairDiagnostic.cancel(timestamp: captureNanos)
+            if bitDepth == 10 { onPipelineFailure?() }
         }
     }
 
     deinit {
         sessionLock.lock()
         defer { sessionLock.unlock() }
-        if let session = compressionSession {
-            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(session)
-            compressionSession = nil
-        }
-        if let refine = refinementSession {
-            VTCompressionSessionCompleteFrames(refine, untilPresentationTimeStamp: .invalid)
-            VTCompressionSessionInvalidate(refine)
-            refinementSession = nil
-        }
+        VTSessionRetirement.retire([compressionSession, refinementSession].compactMap { $0 }, keepAlive: callbackBox)
+        compressionSession = nil
+        refinementSession = nil
     }
 }
 
@@ -406,11 +541,11 @@ class VideoEncoder {
 private let nalStartCode: [UInt8] = [0, 0, 0, 1]
 
 private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallbackRefCon, sourceFrameRefCon, status, _, sampleBuffer) in
-    guard let refcon = outputCallbackRefCon else {
+    // nil while or after the encoder is torn down: the frame is simply dropped.
+    guard let refcon = outputCallbackRefCon,
+          let encoder = EncoderCallbackBox<VideoEncoder>.from(refcon).owner else {
         return
     }
-
-    let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
 
     // Timestamp is packed in the refcon pointer value (see encode()) — no
     // allocation, nothing to free.
@@ -421,10 +556,14 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         timestamp = DispatchTime.now().uptimeNanoseconds
     }
     OSAtomicDecrement32(&encoder.inFlightFrames)
+    encoder.timing.completed(token: timestamp, now: DispatchTime.now().uptimeNanoseconds)
+    if status != noErr || sampleBuffer == nil { encoder.timing.record("callbackFailure") }
     encoder.recordEncodeOutput(latencyNs: DispatchTime.now().uptimeNanoseconds &- timestamp)
 
     guard status == noErr,
           let sampleBuffer = sampleBuffer else {
+        encoder.framePairDiagnostic.cancel(timestamp: timestamp)
+        if status != noErr && encoder.bitDepth == 10 { encoder.onPipelineFailure?() }
         return
     }
 
@@ -504,5 +643,6 @@ private let encodingOutputCallback: VTCompressionOutputCallback = { (outputCallb
         offset += Int(nalLength)
     }
 
+    encoder.framePairDiagnostic.captureOutput(frameData, timestamp: timestamp, isKeyframe: isKeyframe)
     encoder.onEncodedFrame?(frameData, timestamp, isKeyframe)
 }

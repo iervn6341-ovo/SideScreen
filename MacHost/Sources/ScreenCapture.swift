@@ -19,11 +19,58 @@ private class StreamDelegate: NSObject, SCStreamDelegate {
     }
 }
 
-/// Makes the continuous frame timer tolerant of concurrent timestamp writes.
-/// The capture callback can publish a newer submission after the timer samples
-/// `nowNs` but before it acquires the cache lock; that ordering must be treated
-/// as "a frame was just submitted", never as unsigned subtraction.
+/// Chooses a duplicate-frame cadence without ever throttling real capture
+/// frames.  Keeping one quarter of the configured cadence while idle helps
+/// keep VideoToolbox and the client decoder out of their deepest power state;
+/// real activity returns to the target cadence immediately, with no encoder or
+/// capture-session rebuild.
 struct FramePacingClock {
+    static let activeHoldNs: UInt64 = 1_500_000_000
+
+    /// Reserve the next encode opportunity for fresh post-input pixels. Bound
+    /// this grace period so an input that changes nothing cannot stop warm-up.
+    static func mayReplay(nowNs: UInt64, pendingWakeRequestNs: UInt64?) -> Bool {
+        guard let requested = pendingWakeRequestNs else { return true }
+        return nowNs >= requested && nowNs - requested >= 100_000_000
+    }
+
+    static func warmIdleFrameRate(targetFrameRate: Int) -> Int {
+        let target = max(targetFrameRate, 1)
+        return min(target, max(15, target / 4))
+    }
+
+    /// Only duplicate replay uses this interval. Fresh captures bypass it.
+    /// Keeping the existing warm cadence avoids a cold encoder on motion resume.
+    static func replayIntervalNs(targetFrameRate: Int) -> UInt64 {
+        UInt64(max(1_000_000, 1_000_000_000 / warmIdleFrameRate(targetFrameRate: targetFrameRate)))
+    }
+
+    static func isActive(
+        nowNs: UInt64,
+        lastActivityNs: UInt64,
+        holdNs: UInt64 = activeHoldNs
+    ) -> Bool {
+        guard lastActivityNs > 0, nowNs >= lastActivityNs else { return false }
+        return nowNs - lastActivityNs <= holdNs
+    }
+
+    static func submissionIntervalNs(
+        targetFrameRate: Int,
+        nowNs: UInt64,
+        lastActivityNs: UInt64,
+        holdNs: UInt64 = activeHoldNs
+    ) -> UInt64 {
+        let fps = isActive(
+            nowNs: nowNs,
+            lastActivityNs: lastActivityNs,
+            holdNs: holdNs
+        ) ? max(targetFrameRate, 1) : warmIdleFrameRate(targetFrameRate: targetFrameRate)
+        return UInt64(max(1_000_000, 1_000_000_000 / fps))
+    }
+
+    /// The capture callback can publish a newer submission after the timer
+    /// samples `nowNs` but before it acquires the cache lock. Treat that as a
+    /// recent submission instead of allowing unsigned subtraction to wrap.
     static func shouldSubmit(
         nowNs: UInt64,
         lastSubmissionNs: UInt64,
@@ -38,12 +85,17 @@ struct FramePacingClock {
 // MARK: - ScreenCapture
 
 class ScreenCapture {
+    private let colorDiagnostic = CaptureColorDiagnostic()
     private var stream: SCStream?
     private var streamOutput: StreamOutput?
     private var streamDelegate: StreamDelegate?
     private var streamQueue: DispatchQueue?
     private var suspendedStream: SCStream?
+    private var receiverStopTask: Task<Void, Never>?
     private var encoder: VideoEncoder?
+    var shadowLiftAmount: Double? {
+        didSet { encoder?.shadowLiftAmount = shadowLiftAmount; liveTiles?.shadowLiftAmount = shadowLiftAmount }
+    }
     private var display: SCDisplay?
     private var virtualDisplayID: CGDirectDisplayID?
     private var refreshRate: Int = 60
@@ -97,6 +149,8 @@ class ScreenCapture {
     private struct PendingEncodeFrame {
         let buffer: CVPixelBuffer
         let pts: CMTime
+        let contentRevision: UUID
+        let enqueuedAtNs = DispatchTime.now().uptimeNanoseconds
     }
 
     private struct EncodeSlot {
@@ -109,7 +163,10 @@ class ScreenCapture {
     private var encodeQueue: DispatchQueue?
     private struct CachedFrameState {
         var pixelBuffer: CVPixelBuffer?
+        var contentRevision = UUID()
         var lastSubmissionNs: UInt64 = 0
+        var lastActivityNs: UInt64 = 0
+        var pendingWakeRequestNs: UInt64?
     }
     private let cachedFrameLock = OSAllocatedUnfairLock(
         uncheckedState: CachedFrameState()
@@ -125,6 +182,28 @@ class ScreenCapture {
     private var pendingDropFrameCount: UInt64 = 0
     private var idleSkipFrameCount: UInt64 = 0
 
+    /// Pre-arms full-rate pacing before an Android touch event is injected.
+    /// The cached frame is deliberately not encoded here: occupying a
+    /// VideoToolbox in-flight slot with a stale image can delay the first real
+    /// post-input frame. The warm-idle cadence keeps the codec ready already.
+    func noteInteractiveActivity() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let wokeFromIdle = cachedFrameLock.withLockUnchecked { state -> Bool in
+            let wasActive = FramePacingClock.isActive(
+                nowNs: nowNs,
+                lastActivityNs: state.lastActivityNs
+            )
+            state.lastActivityNs = nowNs
+            if !wasActive || state.pendingWakeRequestNs != nil {
+                state.pendingWakeRequestNs = nowNs
+            }
+            return !wasActive
+        }
+        if wokeFromIdle {
+            debugLog("Frame pacing wake requested by client input")
+        }
+    }
+
     private func logCaptureStatsIfNeeded(label: String) {
         let now = DispatchTime.now()
         let elapsed = Double(now.uptimeNanoseconds - captureStatsStart.uptimeNanoseconds) / 1_000_000_000
@@ -133,7 +212,7 @@ class ScreenCapture {
         let capturedFPS = Double(capturedFrameCount) / elapsed
         let submittedFPS = Double(submittedFrameCount) / elapsed
         debugLog(
-            "Capture[\(label)]: sc=\(String(format: "%.1f", capturedFPS))fps, " +
+            "Capture[\(currentServer?.diagnosticLabel ?? "unassigned")/\(label)]: sc=\(String(format: "%.1f", capturedFPS))fps, " +
                 "submitted=\(String(format: "%.1f", submittedFPS))fps, " +
                 "replaced=\(pendingDropFrameCount), idleSkip=\(idleSkipFrameCount)"
         )
@@ -148,6 +227,93 @@ class ScreenCapture {
     private enum SCStreamFrameDisposition: Equatable {
         case skip
         case content
+    }
+
+    // MARK: - Tile encoding (see TileEncoder)
+
+    /// Live strips while the server runs tile mode for this display; the
+    /// full-frame encoder is idle meanwhile.
+    private let liveTilesLock = NSLock()
+    private var liveTilesStorage: TileEncoder?
+    private var liveTiles: TileEncoder? {
+        get { liveTilesLock.lock(); defer { liveTilesLock.unlock() }; return liveTilesStorage }
+        set { liveTilesLock.lock(); liveTilesStorage = newValue; liveTilesLock.unlock() }
+    }
+    /// Capture queue only: M0 shadow measurement next to the full-frame encoder.
+    private var shadowTiles: TileEncoder?
+
+    private static func dirtyRects(_ sampleBuffer: CMSampleBuffer) -> [CGRect]? {
+        let info = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+            as? [[SCStreamFrameInfo: Any]])?.first
+        return (info?[.dirtyRects] as? [NSDictionary])?.compactMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
+    }
+
+    private func makeTileEncoder() -> TileEncoder? {
+        let (width, height) = encodeSize(for: codec)
+        let tiles = TileEncoder(width: width, height: height, frameRate: currentFrameRate,
+                                quality: VideoEncoder.compressionQuality(for: currentQuality, gamingBoost: currentGamingBoost),
+                                bitrateMbps: currentBitrateMbps, bitDepth: bitDepth,
+                                label: currentServer?.diagnosticLabel ?? "unassigned")
+        tiles?.shadowLiftAmount = shadowLiftAmount
+        return tiles
+    }
+
+    /// Tile sessions fix size, depth and rate caps at creation. Rebuild live
+    /// tiles after a pipeline change: an 8-bit tile encoder made just before
+    /// the switch to 10-bit rejected every capture (black Android, 2026-10-30).
+    private func rebuildLiveTilesIfStale() {
+        guard let tiles = liveTiles, let server = currentServer else { return }
+        let (width, height) = encodeSize(for: codec)
+        let quality = VideoEncoder.compressionQuality(for: currentQuality, gamingBoost: currentGamingBoost)
+        guard tiles.layout.width != width || tiles.layout.height != height || tiles.bitDepth != bitDepth
+            || tiles.frameRate != currentFrameRate || tiles.bitrateMbps != currentBitrateMbps
+            || tiles.requestedQuality != quality else { return }
+        debugLog("Tiles[\(server.diagnosticLabel)]: pipeline changed — rebuilding strips")
+        setTileMode(true, server: server)
+    }
+
+    /// Server callback (frameQueue). Tile mode is HEVC only (8- or 10-bit).
+    private func setTileMode(_ active: Bool, server: StreamingServer) {
+        guard active, codec == .hevc, let tiles = makeTileEncoder() else {
+            if liveTiles != nil { debugLog("Tiles: live tiles stopped") }
+            liveTiles = nil
+            if active { debugLog("Tiles: unavailable (codec/session) — staying on full frames") }
+            encoder?.requestKeyframe()
+            return
+        }
+        tiles.onTile = { [weak server] tile, data, timestamp, isKeyframe, group in
+            server?.sendTileFrame(tile: tile, data: data, timestamp: timestamp, isKeyframe: isKeyframe, group: group)
+        }
+        server.sendTileLayout(tiles.layout)
+        liveTiles = tiles
+        // Negotiation may have finished while these sessions were being made:
+        // its own check then found no live tiles, and this encoder still has
+        // the old depth and rejects every capture (black Android, 2026-10-31).
+        rebuildLiveTilesIfStale()
+        guard liveTiles === tiles else { return }
+        // A static screen produces no captures: start every strip from the cached frame.
+        if let cached = cachedFrameLock.withLockUnchecked({ $0.pixelBuffer }) {
+            tiles.submit(cached, dirtyRects: nil, captureNs: DispatchTime.now().uptimeNanoseconds)
+        }
+    }
+
+    /// Receiver lost one strip's chain (or all of them).
+    func requestTileKeyframe(_ tile: Int?) {
+        guard let tiles = liveTiles else { return }
+        tiles.requestKeyframe(tile: tile)
+        tiles.replayPendingKeyframes(timestampNs: DispatchTime.now().uptimeNanoseconds)
+    }
+
+    private func feedShadowTiles(_ sampleBuffer: CMSampleBuffer) {
+        guard TileEncoder.shadowExperimentEnabled, liveTiles == nil, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            if shadowTiles != nil { shadowTiles = nil; debugLog("Tiles: shadow measurement stopped") }
+            return
+        }
+        if shadowTiles?.layout.width != CVPixelBufferGetWidth(frame) || shadowTiles?.layout.height != CVPixelBufferGetHeight(frame)
+            || shadowTiles?.bitDepth != bitDepth {
+            shadowTiles = makeTileEncoder()
+        }
+        shadowTiles?.submit(frame, dirtyRects: Self.dirtyRects(sampleBuffer), captureNs: DispatchTime.now().uptimeNanoseconds)
     }
 
     private func frameDisposition(_ sampleBuffer: CMSampleBuffer) -> SCStreamFrameDisposition {
@@ -205,6 +371,7 @@ class ScreenCapture {
     /// idle. Without this, a client connecting during a static screen would
     /// wait up to one full GOP duration before its decoder could start.
     func requestKeyframeOrReplayCachedFrame(force: Bool = false) {
+        if liveTiles != nil { requestTileKeyframe(nil); return }
         let now = DispatchTime.now().uptimeNanoseconds
         let shouldRequest = keyframeRequestLock.withLock { state -> Bool in
             let throttle = force
@@ -222,7 +389,9 @@ class ScreenCapture {
         requestKeyframe()
 
         guard let encoder,
-              let cached = cachedFrameLock.withLockUnchecked({ $0.pixelBuffer }) else {
+              let cached = cachedFrameLock.withLockUnchecked({ state in
+                  state.pixelBuffer.map { ($0, state.contentRevision) }
+              }) else {
             return
         }
 
@@ -231,8 +400,10 @@ class ScreenCapture {
             timescale: 1_000_000
         )
 
-        encodeQueue?.async {
-            encoder.encode(pixelBuffer: cached, presentationTimeStamp: pts)
+        encodeQueue?.async { [weak self] in
+            guard let self, self.lifecycleLock.withLock({ $0.canSubmitFrames }),
+                  self.cachedFrameLock.withLockUnchecked({ $0.contentRevision == cached.1 }) else { return }
+            encoder.encode(pixelBuffer: cached.0, presentationTimeStamp: pts, contentRevision: cached.1)
         }
     }
 
@@ -247,6 +418,7 @@ class ScreenCapture {
 
     /// Codec for the current encode session. Switching restarts the stream.
     private(set) var codec: StreamCodec = .hevc
+    private(set) var bitDepth = 8
 
     /// Encode dimensions for a codec. HiDPI virtual displays still render at
     /// 2x internally, but the stream uses the bounded size selected by the app
@@ -368,7 +540,8 @@ class ScreenCapture {
         let sourceSize = Self.physicalSize(for: virtualDisplayID)
         let fps = refreshRate
 
-        streamOutput = StreamOutput()
+        let output = StreamOutput()
+        streamOutput = output
 
         let delegate = StreamDelegate()
         delegate.onStreamError = { [weak self] _ in
@@ -400,13 +573,21 @@ class ScreenCapture {
         let scStream = SCStream(filter: filter, configuration: config, delegate: delegate)
         let outputQueue = DispatchQueue(label: "com.sidescreen.scstream.frames", qos: .userInteractive)
         streamQueue = outputQueue
-        try scStream.addStreamOutput(streamOutput!, type: .screen, sampleHandlerQueue: outputQueue)
+        try scStream.addStreamOutput(output, type: .screen, sampleHandlerQueue: outputQueue)
 
         stream = scStream
         debugLog(
             "Stream configured: \(width)x\(height) @ \(fps)fps " +
                 "(source \(sourceSize.width)x\(sourceSize.height), scalesToFit=\(config.scalesToFit), with delegate)"
         )
+    }
+
+    /// Half a frame. The virtual display already refreshes at `fps`, so this
+    /// never adds frames. Asking for exactly one frame made ScreenCaptureKit
+    /// treat slightly early updates as too soon: they arrived 6-8 ms later and
+    /// 2-4 of 55 a second were skipped (2026-12-24).
+    static func captureInterval(fps: Int) -> CMTime {
+        CMTime(value: 1, timescale: CMTimeScale(max(fps, 1) * 2))
     }
 
     private func makeStreamConfiguration(
@@ -418,8 +599,8 @@ class ScreenCapture {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(fps, 1)))
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        config.minimumFrameInterval = Self.captureInterval(fps: fps)
+        StreamColorPolicy.configureCapture(config, bitDepth: bitDepth)
         config.showsCursor = true
         // cached frame + VT in-flight frames + latest-wins slot need six
         // surfaces at 120 Hz. Two extra surfaces keep ScreenCaptureKit fed.
@@ -438,6 +619,7 @@ class ScreenCapture {
         width: Int,
         height: Int,
         codec newCodec: StreamCodec,
+        bitDepth requestedBitDepth: Int? = nil,
         bitrateMbps: Int,
         quality: String,
         gamingBoost: Bool,
@@ -452,18 +634,20 @@ class ScreenCapture {
         }
 
         let oldSize = encodeSize(for: codec)
+        let desiredDepth = newCodec == .hevc ? (requestedBitDepth ?? bitDepth) : 8
         currentBitrateMbps = bitrateMbps
         currentQuality = quality
         currentGamingBoost = gamingBoost
         currentFrameRate = frameRate
 
-        if oldSize.width == width, oldSize.height == height, codec == newCodec {
+        if oldSize.width == width, oldSize.height == height, codec == newCodec, bitDepth == desiredDepth {
             encoder?.updateSettings(
                 bitrateMbps: bitrateMbps,
                 quality: quality,
                 gamingBoost: gamingBoost
             )
             encoder?.requestKeyframe()
+            rebuildLiveTilesIfStale()
             return
         }
 
@@ -474,6 +658,28 @@ class ScreenCapture {
         encodeSlotLock.withLockUnchecked { $0 = EncodeSlot() }
         cachedFrameLock.withLockUnchecked { $0 = CachedFrameState() }
 
+        let server = currentServer
+        let newEncoder = VideoEncoder(
+            width: width,
+            height: height,
+            codec: newCodec,
+            bitDepth: desiredDepth,
+            bitrateMbps: bitrateMbps,
+            quality: quality,
+            gamingBoost: gamingBoost,
+            frameRate: frameRate, diagnosticLabel: server?.diagnosticLabel ?? "unassigned"
+        )
+        newEncoder.shadowLiftAmount = shadowLiftAmount
+        newEncoder.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
+            server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
+        }
+        guard newEncoder.isReady else {
+            configureFrameHandler(label: "encoder-failed")
+            throw NSError(domain: "ScreenCapture", code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "Hardware encoder unavailable"])
+        }
+        let previousDepth = bitDepth
+        bitDepth = newEncoder.bitDepth
         let wasFallback = lifecycleLock.withLock { $0.fallbackActive }
         if wasFallback {
             cgDisplayStream?.stop()
@@ -490,6 +696,7 @@ class ScreenCapture {
             do {
                 try await stream.updateConfiguration(config)
             } catch {
+                bitDepth = previousDepth
                 configureFrameHandler(label: "reconfigure-failed")
                 throw error
             }
@@ -499,22 +706,11 @@ class ScreenCapture {
         codec = newCodec
         refreshRate = frameRate
 
-        let server = currentServer
-        let newEncoder = VideoEncoder(
-            width: width,
-            height: height,
-            codec: newCodec,
-            bitrateMbps: bitrateMbps,
-            quality: quality,
-            gamingBoost: gamingBoost,
-            frameRate: frameRate
-        )
-        newEncoder.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
-            server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
-        }
+        newEncoder.onPipelineFailure = { [weak server] in server?.requestEightBitFallback() }
         newEncoder.requestKeyframe()
         encoder = newEncoder
         configureFrameHandler(label: "negotiated")
+        rebuildLiveTilesIfStale()
 
         if wasFallback {
             attemptFallbackCapture()
@@ -541,7 +737,7 @@ class ScreenCapture {
         idleSkipFrameCount = 0
 
         streamOutput?.onFrameReceived = { [weak self] sampleBuffer in
-            guard let self = self else { return }
+            guard let self = self, self.lifecycleLock.withLock({ $0.canSubmitFrames }) else { return }
             self.capturedFrameCount += 1
             self.logCaptureStatsIfNeeded(label: label)
 
@@ -563,26 +759,69 @@ class ScreenCapture {
                 }
             }
 
+            // Preserve SCStream delivery and its monitor/statistics while removing
+            // all application pixel processing and video submission from this run.
+            guard !CaptureOnlyDiagnostic.enabled else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            if let display = self.display {
+                let size = self.encodeSize(for: self.codec)
+                self.colorDiagnostic.poll(display: display, width: size.0, height: size.1)
+            }
 
             let disposition = self.frameDisposition(sampleBuffer)
             guard disposition != .skip else { return }
+            self.feedShadowTiles(sampleBuffer)
 
             let buffer: CVPixelBuffer
+            var contentRevision = UUID()
             let submissionNs = DispatchTime.now().uptimeNanoseconds
+            var wakeLatencyNs: UInt64?
+            var resumedWithoutInput = false
             if let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                StreamColorPolicy.labelCapturedBuffer(imageBuffer)
                 self.cachedFrameLock.withLockUnchecked { state in
+                    let wasActive = FramePacingClock.isActive(
+                        nowNs: submissionNs,
+                        lastActivityNs: state.lastActivityNs
+                    )
+                    if let requestNs = state.pendingWakeRequestNs,
+                       submissionNs >= requestNs {
+                        wakeLatencyNs = submissionNs - requestNs
+                        state.pendingWakeRequestNs = nil
+                    } else if !wasActive {
+                        resumedWithoutInput = true
+                    }
                     state.pixelBuffer = imageBuffer
+                    state.contentRevision = contentRevision
                     state.lastSubmissionNs = submissionNs
+                    state.lastActivityNs = submissionNs
                 }
                 buffer = imageBuffer
             } else if let cached = self.cachedFrameLock.withLockUnchecked({ state -> CVPixelBuffer? in
                 guard let cached = state.pixelBuffer else { return nil }
                 state.lastSubmissionNs = submissionNs
+                contentRevision = state.contentRevision
                 return cached
             }) {
                 buffer = cached
             } else {
+                return
+            }
+
+            if let wakeLatencyNs {
+                let wakeLatencyMs = Double(wakeLatencyNs) / 1_000_000
+                debugLog("First real frame after input in \(String(format: "%.1f", wakeLatencyMs))ms")
+            } else if resumedWithoutInput {
+                debugLog("Frame pacing resumed from warm idle on a real capture frame")
+            }
+
+            // Tile mode: only dirty strips are encoded, straight from here.
+            if let tiles = self.liveTiles {
+                if CMSampleBufferGetImageBuffer(sampleBuffer) != nil {
+                    tiles.submit(buffer, dirtyRects: Self.dirtyRects(sampleBuffer), captureNs: submissionNs)
+                } else {
+                    tiles.replayPendingKeyframes(timestampNs: submissionNs)
+                }
                 return
             }
 
@@ -593,7 +832,8 @@ class ScreenCapture {
                 let replaced = slot.pending != nil
                 slot.pending = PendingEncodeFrame(
                     buffer: buffer,
-                    pts: pts
+                    pts: pts,
+                    contentRevision: contentRevision
                 )
                 if slot.draining { return (replaced, false) }
                 slot.draining = true
@@ -616,14 +856,14 @@ class ScreenCapture {
         startFramePacingTimer(on: queue, label: label)
     }
 
-    /// Keep the configured stream cadence even when ScreenCaptureKit stops
-    /// producing buffers for an unchanged screen. Repeated frames go through
-    /// the normal VBR session, so they are tiny inter frames rather than CBR
-    /// padding that could saturate the link and collapse FPS.
+    /// Replay unchanged content at the warm cadence even during activity.
+    /// Fresh SCStream frames bypass this timer and are submitted immediately.
     private func startFramePacingTimer(on queue: DispatchQueue, label: String) {
+        guard !CaptureOnlyDiagnostic.enabled else { return }
+        guard lifecycleLock.withLock({ $0.isStreaming && !$0.isReceiverSuspended }) else { return }
         let fps = max(currentFrameRate, 1)
         let intervalNs = max(1_000_000, 1_000_000_000 / fps)
-        let intervalNsUnsigned = UInt64(intervalNs)
+        let idleFPS = FramePacingClock.warmIdleFrameRate(targetFrameRate: fps)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(
             deadline: .now() + .nanoseconds(intervalNs),
@@ -633,22 +873,33 @@ class ScreenCapture {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let shouldEncode = self.lifecycleLock.withLock {
-                $0.isStreaming && !$0.isSleepSuspended
+                $0.canSubmitFrames
             }
             guard shouldEncode else { return }
+            guard self.currentServer?.canAcceptCaptureFrame != false else { return }
 
+            // Tile mode sends nothing for unchanged content, except a slow
+            // refresh so a strip whose last update was lost heals on a still screen.
+            if let tiles = self.liveTiles {
+                tiles.refreshIdle(nowNs: DispatchTime.now().uptimeNanoseconds)
+                return
+            }
+            guard !self.encodeSlotLock.withLockUnchecked({ $0.pending != nil }),
+                  self.encoder?.canAcceptKeepalive == true else { return }
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            let cached = self.cachedFrameLock.withLockUnchecked { state -> CVPixelBuffer? in
+            let cached = self.cachedFrameLock.withLockUnchecked { state -> (CVPixelBuffer, UUID)? in
+                guard FramePacingClock.mayReplay(nowNs: nowNs, pendingWakeRequestNs: state.pendingWakeRequestNs) else { return nil }
                 guard let buffer = state.pixelBuffer else { return nil }
+                let requiredIntervalNs = FramePacingClock.replayIntervalNs(targetFrameRate: fps)
                 guard FramePacingClock.shouldSubmit(
                     nowNs: nowNs,
                     lastSubmissionNs: state.lastSubmissionNs,
-                    intervalNs: intervalNsUnsigned
+                    intervalNs: requiredIntervalNs
                 ) else {
                     return nil
                 }
                 state.lastSubmissionNs = nowNs
-                return buffer
+                return (buffer, state.contentRevision)
             }
             guard let cached else { return }
 
@@ -656,11 +907,15 @@ class ScreenCapture {
                 value: CMTimeValue(nowNs / 1_000),
                 timescale: 1_000_000
             )
-            self.encoder?.encode(pixelBuffer: cached, presentationTimeStamp: pts)
+            self.encoder?.encode(pixelBuffer: cached.0, presentationTimeStamp: pts, contentRevision: cached.1, isKeepalive: true)
         }
         timer.resume()
         framePacingTimer = timer
-        debugLog("Continuous frame pacing enabled: \(fps)fps (\(label))")
+        debugLog(
+            "Frame pacing: fresh target=\(fps)fps, duplicate cap=\(idleFPS)fps, " +
+                "warmIdle=\(idleFPS)fps, hold=\(Double(FramePacingClock.activeHoldNs) / 1_000_000_000)s " +
+                "(\(label))"
+        )
     }
 
     private func stopFramePacingTimer() {
@@ -679,7 +934,15 @@ class ScreenCapture {
         guard let encoder, encoder.hasRefinementSession else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self,
-                  let buffer = self.cachedFrameLock.withLockUnchecked({ $0.pixelBuffer }),
+                  self.lifecycleLock.withLock({ $0.canSubmitFrames }),
+                  self.currentServer?.canAcceptCaptureFrame != false,
+                  !self.encodeSlotLock.withLockUnchecked({ $0.pending != nil }),
+                  let cached = self.cachedFrameLock.withLockUnchecked({ state in
+                      let now = DispatchTime.now().uptimeNanoseconds
+                      guard !FramePacingClock.isActive(nowNs: now, lastActivityNs: state.lastActivityNs),
+                            FramePacingClock.mayReplay(nowNs: now, pendingWakeRequestNs: state.pendingWakeRequestNs) else { return nil as (CVPixelBuffer, UUID)? }
+                      return state.pixelBuffer.map { ($0, state.contentRevision) }
+                  }),
                   let encoder = self.encoder else {
                 return
             }
@@ -687,7 +950,7 @@ class ScreenCapture {
                 value: CMTimeValue(DispatchTime.now().uptimeNanoseconds / 1000),
                 timescale: 1_000_000
             )
-            if encoder.encodeRefinement(pixelBuffer: buffer, presentationTimeStamp: pts) {
+            if encoder.encodeRefinement(pixelBuffer: cached.0, presentationTimeStamp: pts, contentRevision: cached.1) {
                 encoder.requestKeyframe()
             }
         }
@@ -710,24 +973,77 @@ class ScreenCapture {
                 return nil
             }
             guard let frame = next else { break }
-            encoder?.encode(pixelBuffer: frame.buffer, presentationTimeStamp: frame.pts)
+            guard lifecycleLock.withLock({ $0.canSubmitFrames }) else { continue }
+            guard currentServer?.canAcceptCaptureFrame != false else { continue }
+            encoder?.recordCaptureQueueWait(DispatchTime.now().uptimeNanoseconds - frame.enqueuedAtNs)
+            encoder?.encode(pixelBuffer: frame.buffer, presentationTimeStamp: frame.pts, contentRevision: frame.contentRevision)
         }
     }
 
     // MARK: - Start streaming
 
+    var automaticBitrateEnabled: (() -> Bool)?
+    private var receiverRate = ReceiverRatePolicy()
+    private var autoWasEnabled = false
+
+    private func handleReceiverTelemetry(_ feedback: ReceiverFeedback) {
+        // Settings and encoder reconfiguration are driven on the main queue.
+        let enabled = automaticBitrateEnabled?() == true
+        if !enabled {
+            if autoWasEnabled {
+                encoder?.updateSettings(bitrateMbps: currentBitrateMbps, quality: currentQuality, gamingBoost: currentGamingBoost)
+            }
+            autoWasEnabled = false; receiverRate = ReceiverRatePolicy()
+            return
+        }
+        if !autoWasEnabled {
+            autoWasEnabled = true
+            encoder?.updateAutomaticBitrate(currentBitrateMbps)
+        }
+        let changed = receiverRate.update(ceiling: currentBitrateMbps, ageMs: feedback.decodeAgeMs,
+                                          pending: feedback.pending, fps: currentFrameRate,
+                                          assemblyMaxMs: feedback.assemblyMaxMs, lossEvents: feedback.lossEvents,
+                                          decodeQueueDrops: feedback.decodeQueueDrops, hasDecodedFrames: feedback.decodedFPS > 0)
+        // Reassert after a manual quality/bitrate update may have replaced VT.
+        let accepted = encoder?.updateAutomaticBitrate(receiverRate.current) == true
+        if let rate = changed { debugLog("Receiver auto bitrate: \(rate)Mbps accepted=\(accepted)") }
+    }
+
     func startStreaming(to server: StreamingServer?, bitrateMbps: Int = 20, quality: String = "medium", gamingBoost: Bool = false, frameRate: Int = 60) {
         // Save parameters for potential restart
         currentServer = server
+        server?.onSendCapacityAvailable = { [weak self] in
+            guard let self else { return }
+            // Resume the newest cached raw pixels immediately when transport
+            // drains. No timer, encoder reset, or idle-to-motion cooldown.
+            self.encodeQueue?.async { [weak self] in
+                guard let self, self.lifecycleLock.withLock({ $0.canSubmitFrames }),
+                      self.currentServer?.canAcceptCaptureFrame != false,
+                      let cached = self.cachedFrameLock.withLockUnchecked({ state in
+                          state.pixelBuffer.map { ($0, state.contentRevision) }
+                      }) else { return }
+                self.encoder?.encode(pixelBuffer: cached.0, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), contentRevision: cached.1)
+            }
+        }
+        receiverRate = ReceiverRatePolicy(); autoWasEnabled = false
+        server?.onTileModeChanged = { [weak self, weak server] active in
+            guard let self, let server else { return }
+            self.setTileMode(active, server: server)
+        }
+        server?.onTileKeyframeRequested = { [weak self] tile in self?.requestTileKeyframe(tile) }
+        server?.onReceiverFeedback = { [weak self] feedback in
+            DispatchQueue.main.async { [weak self] in self?.handleReceiverTelemetry(feedback) }
+        }
         currentBitrateMbps = bitrateMbps
         currentQuality = quality
         currentGamingBoost = gamingBoost
         currentFrameRate = frameRate
-        lifecycleLock.withLock { $0.startStreaming() }
+        lifecycleLock.withLock { $0.startStreaming(receiverConnected: false) }
 
         let (width, height) = encodeSize(for: codec)
 
-        encoder = VideoEncoder(width: width, height: height, codec: codec, bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost, frameRate: frameRate)
+        encoder = VideoEncoder(width: width, height: height, codec: codec, bitDepth: bitDepth, bitrateMbps: bitrateMbps, quality: quality, gamingBoost: gamingBoost, frameRate: frameRate, diagnosticLabel: server?.diagnosticLabel ?? "unassigned")
+        encoder?.shadowLiftAmount = shadowLiftAmount
         encoder?.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
         }
@@ -748,17 +1064,51 @@ class ScreenCapture {
             state.hasReceivedFirstFrame = false
         }
 
-        configureFrameHandler(label: "initial")
-        Task {
-            do {
-                try await stream?.startCapture()
-                debugLog("SCStream capture started — starting frame flow monitor (3s interval, 5s timeout)")
-                startFrameMonitor()
-            } catch {
-                debugLog("Failed to start SCStream capture: \(error)")
-                debugLog("Attempting CGDisplayStream fallback due to start failure")
-                attemptFallbackCapture()
+        // Keep the virtual desktop and prepared encoder, but do not capture
+        // until protocol negotiation has admitted a receiver.
+        debugLog("Capture prepared — waiting for a receiver")
+        if CaptureOnlyDiagnostic.enabled {
+            debugLog("Capture-only[\(server?.diagnosticLabel ?? "unassigned")]: starting capture without receiver")
+            setReceiverConnected(true)
+        }
+    }
+
+    /// Called on the main queue by connection callbacks. This is never used
+    /// for static content: connected idle streams keep their encoder warm.
+    func setReceiverConnected(_ connected: Bool) {
+        // A tablet may time out because this diagnostic intentionally sends no
+        // video. Keep capture alive so that timeout cannot change the test arm.
+        if CaptureOnlyDiagnostic.enabled && !connected { return }
+        if connected {
+            guard let token = lifecycleLock.withLock({ $0.resumeForReceiver() }) else { return }
+            let previous = detachSCStream()
+            scheduleSCStreamRecovery(token: token, label: "receiver", delayNs: 0, previousStream: previous)
+        } else {
+            let wasFallback = lifecycleLock.withLock { $0.fallbackActive }
+            guard lifecycleLock.withLock({ $0.suspendForReceiver() }) else { return }
+            stopFrameMonitor()
+            stopFramePacingTimer()
+            refinementWork?.cancel()
+            refinementWork = nil
+            encodeSlotLock.withLockUnchecked { $0.pending = nil }
+            cachedFrameLock.withLockUnchecked { $0 = CachedFrameState() }
+            let previous = detachSCStream()
+            let sleeping = suspendedStream
+            suspendedStream = nil
+            let earlierStop = receiverStopTask
+            receiverStopTask = Task { @MainActor in
+                await earlierStop?.value
+                try? await previous?.stopCapture()
+                try? await sleeping?.stopCapture()
             }
+            if wasFallback {
+                cgDisplayStream?.stop()
+                cgDisplayStream = nil
+            }
+            // Serialize after any already-running encode, without blocking UI.
+            let encoder = encoder
+            encodeQueue?.async { encoder?.clearProcessedFrame() }
+            debugLog("Receiver disconnected — capture and encoding suspended; desktop retained")
         }
     }
 
@@ -773,9 +1123,8 @@ class ScreenCapture {
             guard let self = self else { return }
 
             let shouldMonitor = self.lifecycleLock.withLock {
-                $0.isStreaming &&
+                $0.canSubmitFrames &&
                     !$0.fallbackActive &&
-                    !$0.isSleepSuspended &&
                     !$0.recoveryInProgress
             }
             guard shouldMonitor else {
@@ -866,9 +1215,10 @@ class ScreenCapture {
         delayNs: UInt64,
         previousStream: SCStream?
     ) {
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
 
+            await self.receiverStopTask?.value
             try? await previousStream?.stopCapture()
             if delayNs > 0 {
                 try? await Task.sleep(nanoseconds: delayNs)
@@ -1025,7 +1375,7 @@ class ScreenCapture {
 
         debugLog("CGDisplayStream fallback — display \(displayID) (\(width)x\(height))")
 
-        let pixelFormat = Int32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        let pixelFormat = Int32(bitDepth == 10 ? kCVPixelFormatType_ARGB2101010LEPacked : StreamColorPolicy.pixelFormat)
         let queue = DispatchQueue(label: "com.sidescreen.cgdisplaystream", qos: .userInteractive)
 
         guard let displayStream = CGDisplayStream(
@@ -1033,15 +1383,16 @@ class ScreenCapture {
             outputWidth: width,
             outputHeight: height,
             pixelFormat: pixelFormat,
-            properties: nil,
+            properties: StreamColorPolicy.fallbackProperties,
             queue: queue,
             handler: { [weak self] _, _, frameSurface, _ in
                 guard let self = self, let surface = frameSurface else { return }
                 let shouldEncode = self.lifecycleLock.withLock {
-                    $0.isStreaming && $0.fallbackActive && !$0.isSleepSuspended
+                    $0.canSubmitFrames && $0.fallbackActive
                 }
                 guard shouldEncode else { return }
 
+                guard !CaptureOnlyDiagnostic.enabled else { return }
                 var unmanagedPB: Unmanaged<CVPixelBuffer>?
                 let attrs: [String: Any] = [
                     kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
@@ -1054,14 +1405,19 @@ class ScreenCapture {
                 )
 
                 guard cvReturn == kCVReturnSuccess, let pb = unmanagedPB?.takeRetainedValue() else { return }
+                StreamColorPolicy.labelCapturedBuffer(pb)
 
                 // Use CMClock for accurate timestamps instead of raw Mach time
                 let pts = CMClockGetTime(CMClockGetHostTimeClock())
+                let revision = UUID()
                 self.cachedFrameLock.withLockUnchecked { state in
+                    state.contentRevision = revision
                     state.pixelBuffer = pb
                     state.lastSubmissionNs = DispatchTime.now().uptimeNanoseconds
                 }
-                self.encoder?.encode(pixelBuffer: pb, presentationTimeStamp: pts)
+                if self.currentServer?.canAcceptCaptureFrame != false {
+                    self.encoder?.encode(pixelBuffer: pb, presentationTimeStamp: pts, contentRevision: revision)
+                }
             }
         ) else {
             debugLog("Failed to create CGDisplayStream — fallback unavailable")
@@ -1072,7 +1428,7 @@ class ScreenCapture {
         let startResult = displayStream.start()
         if startResult == .success {
             let stillActive = lifecycleLock.withLock {
-                $0.isStreaming && $0.fallbackActive && !$0.isSleepSuspended
+                $0.canSubmitFrames && $0.fallbackActive
             }
             guard stillActive else {
                 displayStream.stop()
@@ -1099,6 +1455,7 @@ class ScreenCapture {
             quality: quality,
             gamingBoost: gamingBoost
         )
+        rebuildLiveTilesIfStale() // strip rate caps are fixed per session
     }
 
     /// Switch the wire codec. No-op when unchanged. When changed mid-stream,
@@ -1113,6 +1470,7 @@ class ScreenCapture {
         guard newCodec != codec else { return }
         debugLog("Switching stream codec: \(codec) -> \(newCodec)")
         codec = newCodec
+        bitDepth = 8
 
         guard encoder != nil else { return }  // not streaming yet; startStreaming will pick it up
 
@@ -1127,8 +1485,9 @@ class ScreenCapture {
             bitrateMbps: currentBitrateMbps,
             quality: currentQuality,
             gamingBoost: currentGamingBoost,
-            frameRate: currentFrameRate
+            frameRate: currentFrameRate, diagnosticLabel: server?.diagnosticLabel ?? "unassigned"
         )
+        newEncoder.shadowLiftAmount = shadowLiftAmount
         newEncoder.onEncodedFrame = { [weak server] data, timestamp, isKeyframe in
             server?.sendFrame(data, timestamp: timestamp, isKeyframe: isKeyframe)
         }
@@ -1152,6 +1511,10 @@ class ScreenCapture {
         stopFramePacingTimer()
         refinementWork?.cancel()
         refinementWork = nil
+        encodeSlotLock.withLockUnchecked { $0.pending = nil }
+        cachedFrameLock.withLockUnchecked { $0 = CachedFrameState() }
+        let stoppedEncoder = encoder
+        encodeQueue?.async { stoppedEncoder?.clearProcessedFrame() }
 
         // Stop SCStream
         let previousStream = detachSCStream()
