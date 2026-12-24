@@ -13,15 +13,27 @@ import android.view.Surface
 
 private fun diagLog(msg: String) = DiagLog.log("VD", msg)
 
-class VideoDecoder(
+internal class VideoDecoder(
     private val surface: Surface,
     private val display: Display? = null,
     initialWidth: Int = 1920,
     initialHeight: Int = 1200,
-    private val mime: String = MediaFormat.MIMETYPE_VIDEO_HEVC,
+    val mime: String = MediaFormat.MIMETYPE_VIDEO_HEVC,
     private val targetFps: Int = 0,
+    val bitDepth: Int = 8,
+    private val onTenBitFailure: ((String) -> Unit)? = null,
+    /**
+     * Full frames: drop late output, the next frame covers it. Tile strips
+     * must render their newest frame — a strip's last update before the
+     * screen goes still may never be followed by another (stale bands).
+     */
+    private val dropStaleOutput: Boolean = true,
+    private val tileGate: TileFrameGate? = null,
+    private val tileIndex: Int = 0,
+    /** The codec is dead (reclaimed by the system or failed); only a new decoder helps. */
+    private val onLost: ((VideoDecoder) -> Unit)? = null,
 ) {
-    private var decoder: MediaCodec? = null
+    @Volatile private var decoder: MediaCodec? = null
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
 
@@ -66,6 +78,25 @@ class VideoDecoder(
 
     private var lastKeyframeRequestNs = 0L
 
+    var onReceiverStats: ((Double, Double, Int) -> Unit)? = null
+    private var receiverStatsAt = System.nanoTime()
+    private var receiverSamples = 0
+    private var receiverAgeNs = 0L
+
+    internal var onStages: ((ReceiverStages) -> Unit)? = null
+
+    /** Uptime nanoseconds of one access unit, keyed by its presentation time. */
+    private class StageMarks(val receivedNs: Long, val queuedNs: Long, val group: TileFrameGroup?) {
+        var outputNs = 0L
+        var releasedNs = 0L
+    }
+
+    // Render callbacks are best effort, so unmatched entries age out.
+    private val stageMarks =
+        object : LinkedHashMap<Long, StageMarks>(MAX_STAGE_MARKS * 2) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, StageMarks>) = size > MAX_STAGE_MARKS
+        }
+
     var onFrameRendered: ((Long) -> Unit)? = null
     var onFrameStats: ((fps: Double, variance: Double) -> Unit)? = null
     var onFrameDecoded: ((ByteArray) -> Unit)? = null
@@ -76,6 +107,7 @@ class VideoDecoder(
         val size: Int,
         val timestamp: Long,
         val isKeyframe: Boolean,
+        val group: TileFrameGroup? = null,
     )
 
     // MediaCodec callbacks and the network receiver run on different threads.
@@ -86,7 +118,7 @@ class VideoDecoder(
     private val pendingInputFrames = ArrayDeque<PendingInputFrame>()
 
     init {
-        setupDecoder()
+        try { setupDecoder() } catch (e: Exception) { release(); throw e }
     }
 
     fun updateResolution(
@@ -103,14 +135,23 @@ class VideoDecoder(
     }
 
     private fun setupDecoder() {
+        inputFrameCount = 0
+        outputFrameCount = 0
+        latencySumNs = 0
+        latencySamples = 0
+        latencyMaxNs = 0
         decoderThread = HandlerThread("DecoderThread", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
         decoderHandler = Handler(decoderThread!!.looper)
 
         applySurfaceFrameRateHint("decoder setup")
 
-        // Find a decoder that supports our resolution (prefer HW, fallback to SW)
-        val decoderName = findBestDecoder(currentWidth, currentHeight)
-        diagLog("setupDecoder: ${currentWidth}x$currentHeight, decoder=$decoderName")
+        // Find a decoder that supports our resolution (hardware only)
+        val decoderName = if (bitDepth == 10) {
+            CodecCapabilities.main10HardwareDecoder(currentWidth, currentHeight, displayRefreshRate.toDouble())
+                ?: throw IllegalStateException("No Main10 hardware decoder for negotiated size/rate")
+        } else findBestDecoder(currentWidth, currentHeight)
+            ?: throw IllegalStateException("No usable hardware decoder for negotiated size")
+        diagLog("setupDecoder: ${currentWidth}x$currentHeight, decoder=$decoderName, bitDepth=$bitDepth")
 
         val codec =
             if (decoderName != null) {
@@ -118,6 +159,9 @@ class VideoDecoder(
             } else {
                 MediaCodec.createDecoderByType(mime)
             }
+        // Known to release() from here on: a codec leaked by a failed setup
+        // would hold the hardware decoder that the next attempt needs.
+        decoder = codec
 
         val callback =
             object : MediaCodec.Callback() {
@@ -143,6 +187,7 @@ class VideoDecoder(
                             pending.size,
                             pending.timestamp,
                             pending.isKeyframe,
+                            pending.group,
                         )
                     }
                 }
@@ -153,7 +198,6 @@ class VideoDecoder(
                     info: MediaCodec.BufferInfo,
                 ) {
                     if (!isRunning || decoder !== codec) {
-                        runCatching { codec.releaseOutputBuffer(index, false) }
                         return
                     }
                     handleOutputBuffer(codec, index, info)
@@ -168,7 +212,12 @@ class VideoDecoder(
                     Log.e(TAG, "Codec error: ${e.diagnosticInfo}", e)
                     needsKeyframe = true
                     releasePendingInputFrames(countAsDropped = true)
-                    requestKeyframe("codec error", force = true)
+                    if (bitDepth == 10) onTenBitFailure?.invoke("codec error: ${e.message}")
+                    if (e.isTransient) {
+                        requestKeyframe("codec error", force = true)
+                    } else {
+                        onLost?.invoke(this@VideoDecoder)
+                    }
                 }
 
                 override fun onOutputFormatChanged(
@@ -269,10 +318,16 @@ class VideoDecoder(
         }
 
         codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+        codec.setOnFrameRenderedListener({ _, presentationTimeUs, renderedNs ->
+            if (isRunning && decoder === codec) recordRendered(presentationTimeUs, renderedNs)
+        }, decoderHandler)
         needsKeyframe = true
-        decoder = codec
         isRunning = true
         codec.start()
+        if (bitDepth == 10) decoderHandler?.postDelayed({
+            if (isRunning && decoder === codec && outputFrameCount == 0L && inputFrameCount > 0L)
+                onTenBitFailure?.invoke("No Main10 output within 3 seconds")
+        }, 3000)
         diagLog(
             "Decoder started: ${currentWidth}x$currentHeight @ ${displayRefreshRate}Hz, " +
                 "maxRenderLatency=${maxRenderLatencyNs / 1_000_000}ms, " +
@@ -293,7 +348,7 @@ class VideoDecoder(
 
     /**
      * Find the best decoder for [mime] at the given resolution.
-     * Prefers hardware decoders, falls back to software if HW can't handle the resolution.
+     * Only usable hardware decoders are eligible.
      * Returns codec name to use with MediaCodec.createByCodecName(), or null for default.
      */
     private fun findBestDecoder(
@@ -305,11 +360,9 @@ class VideoDecoder(
             val targetRate = displayRefreshRate.toDouble().coerceAtLeast(30.0)
             var hwRateDecoder: String? = null
             var hwSizeDecoder: String? = null
-            var swRateDecoder: String? = null
-            var swSizeDecoder: String? = null
 
             for (info in codecList.codecInfos) {
-                if (info.isEncoder) continue
+                if (!CodecCapabilities.isUsableHardwareDecoder(info, mime)) continue
                 val caps =
                     try {
                         info.getCapabilitiesForType(mime)
@@ -343,21 +396,17 @@ class VideoDecoder(
                         hwRateDecoder = info.name
                     } else if (isHardware && hwSizeDecoder == null) {
                         hwSizeDecoder = info.name
-                    } else if (!isHardware && rateSupported && swRateDecoder == null) {
-                        swRateDecoder = info.name
-                    } else if (!isHardware && swSizeDecoder == null) {
-                        swSizeDecoder = info.name
                     }
                 }
             }
 
             // Prefer hardware that advertises the target refresh rate, then any
-            // hardware decoder for the size, then software as a last resort.
-            val chosen = hwRateDecoder ?: hwSizeDecoder ?: swRateDecoder ?: swSizeDecoder
+            // hardware decoder for the size, never silently route screen streaming to software.
+            val chosen = hwRateDecoder ?: hwSizeDecoder
             if (chosen != null) {
                 diagLog(
                     "Selected decoder: $chosen " +
-                        "(rateSupported=${chosen == hwRateDecoder || chosen == swRateDecoder})",
+                        "(rateSupported=${chosen == hwRateDecoder})",
                 )
             } else {
                 diagLog("No decoder supports ${width}x$height — will use default")
@@ -374,6 +423,7 @@ class VideoDecoder(
         frameSize: Int = frameData.size,
         frameTimestamp: Long = System.nanoTime(),
         isKeyframe: Boolean = false,
+        group: TileFrameGroup? = null,
     ) {
         if (!isRunning) {
             diagLog("decode called but isRunning=false")
@@ -420,7 +470,7 @@ class VideoDecoder(
 
         submitOrQueueFrame(
             codec,
-            PendingInputFrame(frameData, frameSize, frameTimestamp, isKeyframe),
+            PendingInputFrame(frameData, frameSize, frameTimestamp, isKeyframe, group),
         )
     }
 
@@ -478,6 +528,7 @@ class VideoDecoder(
                 pending.size,
                 pending.timestamp,
                 pending.isKeyframe,
+                pending.group,
             )
         }
     }
@@ -489,6 +540,7 @@ class VideoDecoder(
         frameSize: Int,
         frameTimestamp: Long,
         isKeyframe: Boolean,
+        group: TileFrameGroup?,
     ) {
         if (!isRunning || decoder !== codec) {
             onFrameDecoded?.invoke(frameData)
@@ -500,6 +552,7 @@ class VideoDecoder(
                     ?: throw IllegalStateException("Input buffer $index is null")
             inputBuffer.clear()
             inputBuffer.put(frameData, 0, frameSize)
+            synchronized(stageMarks) { stageMarks[frameTimestamp / 1000] = StageMarks(frameTimestamp, System.nanoTime(), group) }
             codec.queueInputBuffer(index, 0, frameSize, frameTimestamp / 1000, 0)
             if (isKeyframe) {
                 needsKeyframe = false
@@ -556,6 +609,15 @@ class VideoDecoder(
     ) {
         try {
             outputFrameCount++
+            val statsNow = System.nanoTime()
+            receiverSamples++
+            receiverAgeNs += (statsNow - info.presentationTimeUs * 1000L).coerceAtLeast(0L)
+            val statsElapsed = statsNow - receiverStatsAt
+            if (statsElapsed >= 1_000_000_000L) {
+                onReceiverStats?.invoke(receiverSamples * 1e9 / statsElapsed,
+                    receiverAgeNs / receiverSamples.toDouble() / 1e6, inputBufferCounts().second)
+                receiverStatsAt = statsNow; receiverSamples = 0; receiverAgeNs = 0L
+            }
             if (outputFrameCount == 1L) {
                 diagLog("First output frame! size=${info.size}, flags=${info.flags}")
             }
@@ -587,7 +649,8 @@ class VideoDecoder(
             }
 
             val shouldRender =
-                outputFrameCount == 1L ||
+                !dropStaleOutput ||
+                    outputFrameCount == 1L ||
                     !hasValidLatency ||
                     latencyNs <= maxRenderLatencyNs
 
@@ -601,13 +664,31 @@ class VideoDecoder(
                     )
                 }
                 codec.releaseOutputBuffer(index, false)
+                synchronized(stageMarks) { stageMarks.remove(info.presentationTimeUs) }
                 updateStats()
                 return
             }
 
+            val group = synchronized(stageMarks) { stageMarks[info.presentationTimeUs]?.group }
+            val presentationTimeUs = info.presentationTimeUs
+            if (tileGate != null && group != null) {
+                val handler = decoderHandler
+                tileGate.arrived(tileIndex, group) { timestampNs ->
+                    // Gate timeouts run on the UI thread. Keep codec calls on
+                    // the decoder thread, and ignore buffers from a retired codec.
+                    handler?.post {
+                        if (isRunning && decoder === codec) {
+                            runCatching {
+                                codec.releaseOutputBuffer(index, timestampNs)
+                                finishRelease(presentationTimeUs, nowNs)
+                            }
+                        }
+                    }
+                }
+                return
+            }
             codec.releaseOutputBuffer(index, true)
-            trackFrameTiming(System.nanoTime())
-            updateStats()
+            finishRelease(presentationTimeUs, nowNs)
         } catch (e: Exception) {
             Log.e(TAG, "releaseOutputBuffer failed", e)
             try {
@@ -615,6 +696,31 @@ class VideoDecoder(
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun finishRelease(
+        presentationTimeUs: Long,
+        outputNs: Long,
+    ) {
+        val releasedNs = System.nanoTime()
+        synchronized(stageMarks) {
+            stageMarks[presentationTimeUs]?.let { it.outputNs = outputNs; it.releasedNs = releasedNs }
+        }
+        trackFrameTiming(releasedNs)
+        updateStats()
+    }
+
+    private fun recordRendered(presentationTimeUs: Long, renderedNs: Long) {
+        val marks = synchronized(stageMarks) { stageMarks.remove(presentationTimeUs) } ?: return
+        if (marks.releasedNs == 0L) return
+        fun ms(from: Long, to: Long) = (to - from).coerceAtLeast(0L) / 1e6
+        val stages = ReceiverStages(
+            inputWaitMs = ms(marks.receivedNs, marks.queuedNs),
+            decodeMs = ms(marks.queuedNs, marks.outputNs),
+            releaseMs = ms(marks.outputNs, marks.releasedNs),
+            presentMs = ms(marks.releasedNs, renderedNs),
+        )
+        if (stages.totalMs * 1_000_000 <= MAX_REASONABLE_LATENCY_NS) onStages?.invoke(stages)
     }
 
     private fun trackFrameTiming(timestamp: Long) {
@@ -694,17 +800,28 @@ class VideoDecoder(
 
     fun release() {
         isRunning = false
-        try {
-            val oldDecoder = decoder
-            decoder = null
-            synchronized(inputQueueLock) { availableInputBuffers.clear() }
-            releasePendingInputFrames(countAsDropped = false)
-            oldDecoder?.stop()
-            oldDecoder?.release()
-            decoderThread?.quitSafely()
-            decoderThread = null
-            decoderHandler = null
-        } catch (_: Exception) {
+        val oldDecoder = decoder
+        val oldThread = decoderThread
+        val oldHandler = decoderHandler
+        decoder = null
+        decoderThread = null
+        decoderHandler = null
+        synchronized(inputQueueLock) { availableInputBuffers.clear() }
+        releasePendingInputFrames(countAsDropped = false)
+        if (oldDecoder == null && oldThread == null) return
+        // Vendor codec stop/release can block after abrupt stream loss. Retire
+        // the codec immediately, then tear it down on its own callback thread.
+        val teardown = Runnable {
+            try {
+                runCatching { oldDecoder?.stop() }
+                runCatching { oldDecoder?.release() }
+            } finally {
+                oldThread?.quitSafely()
+            }
+        }
+        if (oldHandler?.post(teardown) != true) {
+            // A failed setup may have no live callback looper.
+            Thread(teardown, "DecoderRelease").start()
         }
     }
 
@@ -715,5 +832,6 @@ class VideoDecoder(
         private const val MAX_REASONABLE_LATENCY_NS = 2_000_000_000L
         private const val IDLE_TIMING_RESET_NS = 250_000_000L
         private const val MAX_PENDING_INPUT_FRAMES = 3
+        private const val MAX_STAGE_MARKS = 32
     }
 }

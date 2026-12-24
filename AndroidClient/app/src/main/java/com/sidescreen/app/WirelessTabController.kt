@@ -5,9 +5,17 @@ import android.content.Intent
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.google.android.material.textfield.TextInputLayout
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import androidx.core.widget.doAfterTextChanged
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /**
  * Five-state UI machine for the Wireless tab on Android.
@@ -28,6 +36,7 @@ class WirelessTabController(
         deviceName: String,
         macName: String,
     ) -> Unit,
+    private val onReconnectRequested: (PairedHostStorage.Entry) -> Unit,
 ) {
     data class Views(
         val connecting: View,
@@ -58,16 +67,38 @@ class WirelessTabController(
         val idleMacIp: TextView,
         val repairTitle: TextView,
         val repairMessage: TextView,
+        val discoveryPanel: View,
+        val discoveryStatus: TextView,
+        val discoveryResults: LinearLayout,
+        val discoveryRefresh: Button,
     )
 
     enum class State { FIRST_TIME, CONNECTING, CONNECTED, PAIRED_IDLE, REPAIR_NEEDED, PERM_DENIED }
 
     private var state: State = State.FIRST_TIME
     private var pendingManualEndpoint: WirelessEndpoint.Parsed? = null
+    private var pendingLanSelection: LanServiceEndpoint? = null
+    private val lanBrowser = LanServiceBrowser(activity)
+    private var visible = false
+    private var foreground = false
+    private var browsing = false
+    private var nearbyEndpoints: List<LanServiceEndpoint> = emptyList()
+    private var manualExpanded = false
+    private var manualToggle: Button? = null
+    private val codeClient = CodePairingClient()
+    private var codeJob: Job? = null
+    private var codeDialog: androidx.appcompat.app.AlertDialog? = null
 
     fun bind() {
-        views.scanButton.setOnClickListener { triggerScan() }
-        views.rescanButton.setOnClickListener { triggerScan() }
+        val parent = views.manualConnection.parent as LinearLayout
+        manualToggle = com.google.android.material.button.MaterialButton(activity).apply {
+            text = "Manual connection…"
+            setOnClickListener { manualExpanded = !manualExpanded; transition(state) }
+        }
+        parent.addView(manualToggle, parent.indexOfChild(views.manualConnection), LinearLayout.LayoutParams(-1, -2))
+        views.scanButton.setOnClickListener { pendingLanSelection = null; pendingManualEndpoint = null; triggerScan() }
+        views.rescanButton.setOnClickListener { pendingLanSelection = null; pendingManualEndpoint = null; triggerScan() }
+        views.discoveryRefresh.setOnClickListener { startLanSearch() }
         views.openSettingsButton.setOnClickListener { cameraPerm.openAppSettings() }
         views.forgetButton.setOnClickListener {
             storage.clear()
@@ -83,8 +114,8 @@ class WirelessTabController(
                     transition(State.FIRST_TIME)
                     return@setOnClickListener
                 }
-            showConnecting("Reconnecting to ${entry.macName}", "${entry.host}:${entry.port}")
-            attemptAutoConnect(entry)
+            showConnecting("Finding ${entry.macName}", "Checking its current address over Bluetooth…")
+            onReconnectRequested(entry)
         }
         views.manualConnectButton.setOnClickListener { connectManually() }
     }
@@ -118,12 +149,155 @@ class WirelessTabController(
         views.repair.visibility = if (next == State.REPAIR_NEEDED) View.VISIBLE else View.GONE
         views.permDenied.visibility = if (next == State.PERM_DENIED) View.VISIBLE else View.GONE
         views.manualConnection.visibility =
-            if (next in setOf(State.FIRST_TIME, State.PAIRED_IDLE, State.REPAIR_NEEDED, State.PERM_DENIED)) {
+            if (manualExpanded && next in setOf(State.FIRST_TIME, State.PAIRED_IDLE, State.REPAIR_NEEDED, State.PERM_DENIED)) {
                 View.VISIBLE
             } else {
                 View.GONE
             }
+        manualToggle?.visibility = if (next == State.CONNECTING || next == State.CONNECTED) View.GONE else View.VISIBLE
         refreshManualConnection()
+        updateLanSearch()
+    }
+
+    fun onForeground() { foreground = true; updateLanSearch() }
+    fun onBackground() { foreground = false; dismissCodePairing(); updateLanSearch() }
+    fun hide() { visible = false; dismissCodePairing(); updateLanSearch() }
+    private fun dismissCodePairing() {
+        codeJob?.cancel(); codeJob = null; codeClient.cancel()
+        codeDialog?.dismiss(); codeDialog = null
+    }
+
+    private fun updateLanSearch() {
+        val show = visible && state != State.CONNECTED
+        views.discoveryPanel.visibility = if (show) View.VISIBLE else View.GONE
+        renderDevices()
+        views.discoveryRefresh.isEnabled = state != State.CONNECTING
+        if (show && foreground && state != State.CONNECTING) {
+            if (!browsing) startLanSearch()
+        } else {
+            lanBrowser.stop()
+            browsing = false
+        }
+    }
+
+    private fun startLanSearch() {
+        if (!visible || !foreground || state == State.CONNECTING) return
+        browsing = true
+        lanBrowser.start { endpoints, status ->
+            views.discoveryStatus.text = status
+            nearbyEndpoints = endpoints
+            renderDevices()
+        }
+    }
+
+    private fun renderDevices() {
+        views.discoveryResults.removeAllViews()
+        fun label(text: String) {
+            views.discoveryResults.addView(TextView(activity).apply { this.text = text; setTextColor(android.graphics.Color.LTGRAY); setPadding(0, 16, 0, 8) })
+        }
+        fun button(text: String, action: () -> Unit) {
+            views.discoveryResults.addView(com.google.android.material.button.MaterialButton(activity).apply {
+                this.text = text; isAllCaps = false; isEnabled = state != State.CONNECTING
+                setOnClickListener { action() }
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        val saved = storage.loadAll()
+        if (saved.isNotEmpty()) {
+            label("Saved Macs")
+            saved.forEach { entry -> button(entry.macName) {
+                storage.save(entry)
+                showConnecting("Finding ${entry.macName}", "Checking its current address over Bluetooth…")
+                onReconnectRequested(entry)
+            } }
+        }
+        label("Nearby available devices")
+        nearbyEndpoints.forEach { endpoint -> button(endpoint.label) {
+            val known = saved.firstOrNull { endpoint.matchesPairing(it.token, it.port) }
+            if (known != null) {
+                // Reconnect through the saved/authenticated endpoint, never send
+                // a saved token directly to an untrusted discovery address.
+                storage.save(known)
+                showConnecting("Finding ${known.macName}", "Checking its current address over Bluetooth…")
+                onReconnectRequested(known)
+            } else {
+                pendingManualEndpoint = null; pendingLanSelection = endpoint
+                choosePairingMethod(endpoint)
+            }
+        } }
+    }
+
+    private fun choosePairingMethod(endpoint: LanServiceEndpoint) {
+        if (endpoint.codePort == null) {
+            Toast.makeText(activity, "Scan the QR for ${endpoint.label} to pair once", Toast.LENGTH_LONG).show()
+            triggerScan()
+            return
+        }
+        MaterialAlertDialogBuilder(activity).setTitle(endpoint.label)
+            .setItems(arrayOf("Enter 6-digit pairing code", "Scan QR Code")) { _, which ->
+                if (which == 0) showCodePairing(endpoint) else triggerScan()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showCodePairing(endpoint: LanServiceEndpoint) {
+        dismissCodePairing()
+        val scope = (activity as? LifecycleOwner)?.lifecycleScope ?: return
+        val inputLayout = TextInputLayout(activity).apply {
+            hint = "6-digit pairing code"
+            helperText = "On the Mac: Wireless → Generate New Code"
+            setPadding(24, 16, 24, 8)
+        }
+        val input = com.google.android.material.textfield.TextInputEditText(inputLayout.context).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            keyListener = android.text.method.DigitsKeyListener.getInstance("0123456789")
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            setSingleLine()
+        }
+        inputLayout.addView(input)
+        val dialog = MaterialAlertDialogBuilder(activity).setTitle("Pair with ${endpoint.label}")
+            .setView(inputLayout).setPositiveButton("Pair", null).setNegativeButton("Cancel", null)
+            .setNeutralButton("Scan QR Code") { _, _ -> triggerScan() }.create()
+        codeDialog = dialog
+        dialog.setOnDismissListener {
+            codeJob?.cancel(); codeJob = null; codeClient.cancel()
+            if (codeDialog === dialog) codeDialog = null
+        }
+        dialog.setOnShowListener {
+            val button = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+            button.isEnabled = false
+            input.doAfterTextChanged {
+                inputLayout.error = null
+                button.isEnabled = CodePairingProtocol.validCode(it.toString()) && codeJob?.isActive != true
+            }
+            button.setOnClickListener {
+                val code = input.text?.toString().orEmpty()
+                if (!CodePairingProtocol.validCode(code)) return@setOnClickListener
+                inputLayout.error = null; button.isEnabled = false; button.text = "Pairing…"
+                codeJob = scope.launch {
+                    try {
+                        val entry = codeClient.pair(endpoint, code)
+                        if (codeDialog !== dialog || !foreground || !visible) return@launch
+                        codeJob = null; dialog.dismiss()
+                        pendingLanSelection = null; pendingManualEndpoint = null
+                        storage.save(entry); populateManualEndpoint(entry.host, entry.port)
+                        showConnecting("Connecting to ${entry.macName}", "Paired with code")
+                        attemptAutoConnect(entry)
+                    } catch (_: CancellationException) {
+                    } catch (error: Exception) {
+                        if (codeDialog === dialog) {
+                            inputLayout.error = when ((error as? CodePairingClient.Failure)?.reason) {
+                                "unavailable" -> "Generate a pairing code on the Mac first."
+                                "expired" -> "Code expired. Generate a new code on the Mac."
+                                "locked" -> "Too many attempts. Generate a new code on the Mac."
+                                "rejected" -> "Incorrect or already used code. Check the Mac code and try again."
+                                else -> "Couldn't verify pairing. Check the Mac and network, then try a new code."
+                            }
+                            button.text = "Pair"; button.isEnabled = CodePairingProtocol.validCode(input.text.toString())
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
     /**
@@ -135,6 +309,7 @@ class WirelessTabController(
      * confusing because it could run silently while the user toggled tabs.
      */
     fun show() {
+        visible = true
         val entry = storage.load()
         when {
             entry != null -> {
@@ -149,8 +324,17 @@ class WirelessTabController(
 
     fun onScanResult(url: String) {
         val parsed = PairingURL.parse(url) ?: return
+        val selected = pendingLanSelection
+        if (selected != null && !selected.matchesPairing(parsed.token, parsed.port)) {
+            Toast.makeText(activity, "This QR belongs to another Mac or display. Select the Mac again or scan its matching QR.", Toast.LENGTH_LONG).show()
+            pendingLanSelection = null
+            return
+        }
+        // Discovery records are public. Use the QR's endpoint when authorizing
+        // a new Mac, so a spoofed advertisement cannot redirect its pairing token.
         val endpoint = pendingManualEndpoint ?: WirelessEndpoint.Parsed(parsed.host, parsed.port)
         pendingManualEndpoint = null
+        pendingLanSelection = null
         val deviceName = (android.os.Build.MODEL ?: "Android").take(64)
         storage.save(PairedHostStorage.Entry(endpoint.host, endpoint.port, parsed.token, parsed.macName))
         populateManualEndpoint(endpoint.host, endpoint.port)
@@ -216,6 +400,19 @@ class WirelessTabController(
         transition(State.CONNECTED)
     }
 
+    /** Continue reconnecting with either a BLE-refreshed or saved endpoint. */
+    fun connectResolvedEntry(
+        entry: PairedHostStorage.Entry,
+        discoveredOverBle: Boolean,
+    ) {
+        storage.save(entry)
+        populateManualEndpoint(entry.host, entry.port)
+        views.idleMacIp.text = "${entry.host}:${entry.port}"
+        val source = if (discoveredOverBle) "Found over Bluetooth" else "Using saved address"
+        showConnecting("Connecting to ${entry.macName}", "$source · ${entry.host}:${entry.port}")
+        attemptAutoConnect(entry)
+    }
+
     fun onCameraPermissionResult(granted: Boolean) {
         if (granted) {
             // Re-evaluate; user just granted, jump straight into scanner.
@@ -228,6 +425,7 @@ class WirelessTabController(
 
     fun onScanCancelled() {
         pendingManualEndpoint = null
+        pendingLanSelection = null
         refreshManualConnection()
     }
 
@@ -283,6 +481,7 @@ class WirelessTabController(
     }
 
     private fun connectManually() {
+        pendingLanSelection = null
         views.manualHostLayout.error = null
         views.manualPortLayout.error = null
 

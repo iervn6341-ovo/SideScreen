@@ -19,7 +19,31 @@ class PairedHostStorage(context: Context) {
             ((host.hashCode() * 31 + port) * 31 + macName.hashCode()) * 31 + token.contentHashCode()
     }
 
+    fun loadAll(): List<Entry> {
+        val encoded = prefs.getString("paired_hosts_v2", null) ?: return listOfNotNull(load())
+        return runCatching {
+            val array = org.json.JSONArray(encoded)
+            (0 until array.length()).mapNotNull { index ->
+                runCatching {
+                    val item = array.getJSONObject(index)
+                    val token = Base64.decode(item.getString("token"), Base64.NO_WRAP or Base64.NO_PADDING)
+                    require(token.size == 32)
+                    require(item.getInt("port") in 1..65535)
+                    Entry(item.getString("host"), item.getInt("port"), token, item.getString("name"))
+                }.getOrNull()
+            }
+        }.getOrElse { listOfNotNull(load()) }
+    }
+
+    private fun writeAll(entries: List<Entry>) {
+        val array = org.json.JSONArray()
+        entries.forEach { entry -> array.put(org.json.JSONObject().put("host", entry.host).put("port", entry.port)
+            .put("token", Base64.encodeToString(entry.token, Base64.NO_WRAP or Base64.NO_PADDING)).put("name", entry.macName)) }
+        prefs.edit().putString("paired_hosts_v2", array.toString()).apply()
+    }
+
     fun save(entry: Entry) {
+        writeAll(rememberPairedHost(loadAll(), entry))
         prefs.edit()
             .putString("host", entry.host)
             .putInt("port", entry.port)
@@ -44,6 +68,13 @@ class PairedHostStorage(context: Context) {
     }
 
     fun clear() {
+        val current = load()
+        val remaining = loadAll().filterNot { current != null && it.token.contentEquals(current.token) && it.port == current.port }
         prefs.edit().clear().apply()
+        writeAll(remaining)
+        remaining.firstOrNull()?.let { save(it) }
     }
 }
+
+internal fun rememberPairedHost(entries: List<PairedHostStorage.Entry>, entry: PairedHostStorage.Entry) =
+    listOf(entry) + entries.filterNot { it.token.contentEquals(entry.token) && it.port == entry.port }

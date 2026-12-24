@@ -4,10 +4,14 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Process
+import android.media.MediaFormat
+import org.json.JSONObject
+import org.json.JSONArray
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.DataInputStream
@@ -15,9 +19,23 @@ import java.io.IOException
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Closing raw sockets interrupts blocked I/O without acquiring stream locks. */
+internal fun closeStreamTransports(
+    video: Socket?,
+    control: Socket?,
+    udp: java.net.DatagramSocket?,
+    workers: List<ExecutorService>,
+) {
+    runCatching { udp?.close() }
+    runCatching { control?.close() }
+    runCatching { video?.close() }
+    // Workers may be in blocking I/O or codec calls. The UI must never join them.
+    workers.forEach { it.shutdownNow() }
+}
 
 class StreamClient(
     private val host: String,
@@ -32,13 +50,40 @@ class StreamClient(
     private var controlSocket: Socket? = null
     private var controlInputStream: DataInputStream? = null
     private var controlOutputStream: java.io.DataOutputStream? = null
-    private var isConnected = false
+    @Volatile private var isConnected = false
+    private val closed = AtomicBoolean(false)
+    @Volatile private var extensionReady = false
+    @Volatile private var receiverFeedback = ReceiverFeedback()
+    var wifiLockMode: () -> String = { "off" }
+    @Volatile private var lastDecoderStatsAt = 0L
+    private var lastTelemetryAt = 0L
+    private val preferredMime by lazy { CodecCapabilities.preferredStreamMime(renderWidth, renderHeight) }
     @Volatile private var isControlConnected = false
 
     // Callback includes actual frame size (may differ from buffer.size due to pooling),
     // receive timestamp, and whether the frame can restart HEVC decoding.
     var onFrameReceived: ((ByteArray, Int, Long, Boolean) -> Unit)? = null
+
+    // Tile mode (Mac "tileLayout"): each strip is its own stream and decoder.
+    internal var onTileLayout: ((TileGeometry?) -> Unit)? = null
+    internal var onTileFrameReceived: ((tile: Int, data: ByteArray, size: Int, timestamp: Long, isKeyframe: Boolean, group: TileFrameGroup?) -> Unit)? = null
+    var onTileBroken: ((tile: Int) -> Unit)? = null
+    var tileGroupCounts: () -> Pair<Int, Int> = { 0 to 0 }
+
+    /** Published by the control thread, used only by the UDP thread. */
+    @Volatile private var tileReassemblers: Array<UdpFrameReassembler>? = null
+    @Volatile private var lastCountedTileGroup = 0L
+    @Volatile private var tileGrouped = false
+    private val tileRecoveryNs = LongArray(TileGeometry.SUPPORTED_TILES)
+    private val tileRecoveryRetryPending = BooleanArray(TileGeometry.SUPPORTED_TILES)
     var onConnectionStatus: ((Boolean) -> Unit)? = null
+
+    /** Valid once [onConnectionStatus] reported false. */
+    @Volatile var endReason = StreamEnd.LINK_LOST
+        private set
+
+    /** Set for wireless streams only: adb closes a dead USB socket by itself. */
+    @Volatile private var silence: SilenceDetector? = null
     var onDisplaySize: ((Int, Int, Int) -> Unit)? = null // width, height, rotation
     var onStats: ((Double, Double) -> Unit)? = null
 
@@ -47,6 +92,9 @@ class StreamClient(
 
     /** Stream codec for sync-frame parsing. HEVC unless the server says otherwise. */
     @Volatile var streamCodecIsHevc = true
+    @Volatile var streamBitDepth = 8
+    var onBitDepthSelected: ((Int) -> Unit)? = null
+    @Volatile private var requestedEightBit = false
         private set
 
     /** True once a MESSAGE_CODEC_SELECTED arrived — distinguishes new Macs from old. */
@@ -158,6 +206,10 @@ class StreamClient(
 
     suspend fun connect() =
         withContext(Dispatchers.IO) {
+            // Probe before opening TCP; capability lookup must not consume the
+            // host's short legacy-client negotiation window.
+            CodecCapabilities.hasMain10Hardware
+            preferredMime
             try {
                 socket =
                     Socket(host, port).apply {
@@ -167,6 +219,13 @@ class StreamClient(
                 outputStream = java.io.DataOutputStream(socket?.getOutputStream())
                 streamCodecIsHevc = true
                 codecNegotiated = false
+                streamBitDepth = 8
+                requestedEightBit = false
+                extensionReady = false
+                clearTileMode()
+                receiverFeedback = ReceiverFeedback(); lastDecoderStatsAt = 0; lastTelemetryAt = 0
+                outputStream?.writeByte(19) // payload-free extension opt-in; old hosts ignore
+                advertiseMain10Support()
                 targetFps = 0
                 advertiseTargetFpsSupport() // MUST precede type 8, see below
                 advertiseAvcOnlyIfNeeded() // MUST precede type 8: type 8 can trigger the server's early protocol finish
@@ -186,8 +245,7 @@ class StreamClient(
                 receiveData()
             } catch (e: Exception) {
                 Log.e(TAG, "❌ Connection error", e)
-                onConnectionStatus?.invoke(false)
-                cleanup()
+                disconnect()
             }
         }
 
@@ -206,7 +264,10 @@ class StreamClient(
     suspend fun connectWireless(
         token: ByteArray,
         deviceName: String,
+        connectTimeoutMs: Int = 5000,
     ) = withContext(Dispatchers.IO) {
+        CodecCapabilities.hasMain10Hardware
+        preferredMime
         Log.i(TAG, "connectWireless: trying $host:$port (device=$deviceName, token bytes=${token.size})")
 
         // Force the socket onto the active WiFi network. On some Android setups
@@ -216,6 +277,11 @@ class StreamClient(
         val s =
             try {
                 val sock = Socket()
+                synchronized(closed) {
+                    if (closed.get()) throw IOException("Connection attempt cancelled")
+                    // Register before connect/auth so disconnect can interrupt both.
+                    socket = sock
+                }
                 sock.tcpNoDelay = true
                 val wifiNetwork =
                     context?.let { ctx ->
@@ -232,16 +298,20 @@ class StreamClient(
                 } else {
                     Log.w(TAG, "connectWireless: no WiFi network found, using default routing")
                 }
-                sock.connect(java.net.InetSocketAddress(host, port), 5000)
+                sock.connect(java.net.InetSocketAddress(host, port), connectTimeoutMs)
+                // A host that accepts but never answers must not hang the handshake.
+                sock.soTimeout = HANDSHAKE_TIMEOUT_MS
                 sock
             } catch (e: java.net.SocketTimeoutException) {
-                Log.e(TAG, "connectWireless: TCP connect timeout to $host:$port (5s)")
+                Log.e(TAG, "connectWireless: TCP connect timeout to $host:$port (${connectTimeoutMs}ms)")
+                runCatching { socket?.close() }
                 throw WirelessConnectError.NetworkUnreachable
             } catch (e: IOException) {
                 Log.e(
                     TAG,
                     "connectWireless: TCP connect failed to $host:$port: ${e.javaClass.simpleName}: ${e.message}",
                 )
+                runCatching { socket?.close() }
                 throw WirelessConnectError.NetworkUnreachable
             }
         Log.i(
@@ -295,11 +365,20 @@ class StreamClient(
         Log.i(TAG, "connectWireless: handshake response status=$status")
         when (status) {
             AuthHandshake.ResponseStatus.OK -> {
-                socket = s
+                if (closed.get()) throw WirelessConnectError.NetworkUnreachable
+                s.soTimeout = 0 // a still screen may send no video; pings watch the link instead
+                silence = SilenceDetector(SILENT_PINGS_BEFORE_DEAD)
                 inputStream = DataInputStream(java.io.BufferedInputStream(s.getInputStream(), 65536))
                 outputStream = java.io.DataOutputStream(s.getOutputStream())
                 streamCodecIsHevc = true
                 codecNegotiated = false
+                streamBitDepth = 8
+                requestedEightBit = false
+                extensionReady = false
+                clearTileMode()
+                receiverFeedback = ReceiverFeedback(); lastDecoderStatsAt = 0; lastTelemetryAt = 0
+                outputStream?.writeByte(19) // payload-free extension opt-in; old hosts ignore
+                advertiseMain10Support()
                 targetFps = 0
                 advertiseTargetFpsSupport() // MUST precede type 8, see below
                 advertiseAvcOnlyIfNeeded() // MUST precede type 8: type 8 can trigger the server's early protocol finish
@@ -330,6 +409,29 @@ class StreamClient(
         }
     }
 
+    private fun advertiseMain10Support() {
+        // Final dimensions/rate are checked again before configuring the decoder.
+        if (CodecCapabilities.main10Failed ||
+            !CodecCapabilities.hasMain10Hardware) return
+        outputStream?.let { out ->
+            out.writeByte(MESSAGE_CLIENT_MAIN10)
+            out.flush()
+            diagLog("Advertised hardware HEVC Main10")
+        }
+    }
+
+    fun requestEightBitFallback(reason: String) {
+        if (streamBitDepth != 10 || requestedEightBit) return
+        requestedEightBit = true
+        CodecCapabilities.main10Failed = true
+        diagLog("Requesting 8-bit fallback: $reason")
+        networkScope.launch {
+            outputStream?.let { out ->
+                runCatching { synchronized(out) { out.writeByte(MESSAGE_CLIENT_NEEDS_EIGHT_BIT); out.flush() } }
+            }
+        }
+    }
+
     private fun advertiseFrameMetadataSupport() {
         outputStream?.let { out ->
             out.writeByte(MESSAGE_CLIENT_SUPPORTS_FRAME_METADATA)
@@ -339,7 +441,7 @@ class StreamClient(
     }
 
     private fun advertiseAvcOnlyIfNeeded() {
-        if (CodecCapabilities.hasHevcDecoder) return
+        if (preferredMime == MediaFormat.MIMETYPE_VIDEO_HEVC) return
         outputStream?.let { out ->
             out.writeByte(MESSAGE_CLIENT_AVC_ONLY)
             out.flush()
@@ -374,6 +476,54 @@ class StreamClient(
         }
     }
 
+    private fun sendExtension(message: JSONObject) {
+        if (!extensionReady) return
+        val body = message.toString().toByteArray(Charsets.UTF_8)
+        if (body.size !in 1..4096) return
+        outputStream?.let { out -> synchronized(out) {
+            out.write(StreamExtensionPacket.encode(message.toString())); out.flush()
+        } }
+    }
+
+    fun reportPresentationStats(fps: Double, jitterMs: Double) {
+        receiverFeedback.presentation(fps, jitterMs, System.nanoTime())
+    }
+
+    /**
+     * How long a frame may wait for its last strip: the network wait, capped.
+     * 120 ms cut frames shown with a strip missing from 10% to 1.8% over Wi-Fi
+     * but added visible delay on late frames (2026-11-02); 60 ms splits that.
+     */
+    fun tileGateWaitMs(): Long = (tileReassemblers?.maxOfOrNull { it.deadlineMs } ?: 33L).coerceIn(33L, 60L)
+
+    internal fun reportStages(stages: ReceiverStages) {
+        receiverFeedback.stages(stages)
+    }
+
+    fun reportDecoderStats(fps: Double, ageMs: Double, pending: Int) {
+        lastDecoderStatsAt = System.nanoTime()
+        if (!extensionReady) return
+        runCatching { touchExecutor.execute { publishReceiverFeedback(fps, ageMs, pending) } }
+    }
+
+    private fun publishReceiverFeedback(fps: Double, ageMs: Double, pending: Int) {
+        if (!extensionReady) return
+        val now = System.nanoTime()
+        if (now - lastTelemetryAt < 750_000_000L) return
+        lastTelemetryAt = now
+        runCatching {
+            val report = JSONObject().put("version", 1).put("kind", "telemetry")
+                .put("decodedFps", fps).put("decodeAgeMs", ageMs).put("pending", pending)
+                .put("transport", if (udpRunning) "udp" else "tcp")
+                .put("wifiLock", wifiLockMode())
+            receiverFeedback.snapshot(now).forEach { (key, value) -> report.put(key, value) }
+            val (groupsComplete, groupsPartial) = tileGroupCounts()
+            report.put("tileGroupsComplete", groupsComplete).put("tileGroupsPartial", groupsPartial)
+            tileReassemblers?.maxOfOrNull { it.deadlineMs }?.let { report.put("udpDeadlineMs", it) }
+            sendExtension(report)
+        }
+    }
+
     private fun sendRenderSize() {
         if (renderWidth <= 0 || renderHeight <= 0) return
         outputStream?.let { out ->
@@ -399,13 +549,21 @@ class StreamClient(
                 val cp = controlPort()
                 if (cp == port) return@launch
 
-                val sock =
-                    Socket().apply {
-                        tcpNoDelay = true
-                        runCatching { trafficClass = CONTROL_TRAFFIC_CLASS }
-                        bindToWifiIfAvailable()
-                        connect(java.net.InetSocketAddress(host, cp), CONTROL_CONNECT_TIMEOUT_MS)
+                val sock = Socket()
+                synchronized(closed) {
+                    if (closed.get()) {
+                        sock.close()
+                        return@launch
                     }
+                    // Register before connect/auth so disconnect can interrupt both.
+                    controlSocket = sock
+                }
+                sock.apply {
+                    tcpNoDelay = true
+                    runCatching { trafficClass = CONTROL_TRAFFIC_CLASS }
+                    bindToWifiIfAvailable()
+                    connect(java.net.InetSocketAddress(host, cp), CONTROL_CONNECT_TIMEOUT_MS)
+                }
 
                 if (token != null && deviceName != null) {
                     val request = AuthHandshake.encodeRequest(token, deviceName)
@@ -431,7 +589,6 @@ class StreamClient(
                     }
                 }
 
-                controlSocket = sock
                 controlInputStream = DataInputStream(java.io.BufferedInputStream(sock.getInputStream(), 4096))
                 controlOutputStream = java.io.DataOutputStream(sock.getOutputStream())
                 isControlConnected = true
@@ -506,6 +663,7 @@ class StreamClient(
             try {
                 while (isConnected) {
                     val type = input.readByte()
+                    silence?.heard()
 
                     when (type.toInt()) {
                         MESSAGE_VIDEO_FRAME -> {
@@ -514,6 +672,10 @@ class StreamClient(
 
                         MESSAGE_VIDEO_FRAME_WITH_METADATA -> {
                             receiveVideoFrame(input, hasMetadata = true)
+                        }
+
+                        MESSAGE_TILE_FRAME -> {
+                            receiveTileFrame(input)
                         }
 
                         1 -> { // Display size + rotation
@@ -528,6 +690,14 @@ class StreamClient(
                             val buf = ByteArray(8)
                             input.readFully(buf)
                             handlePong(buf)
+                        }
+
+                        MESSAGE_BIT_DEPTH_SELECTED -> {
+                            val depth = input.readUnsignedByte()
+                            require(depth == 8 || depth == 10) { "Invalid bit depth $depth" }
+                            streamBitDepth = depth
+                            diagLog("Host selected $depth-bit SDR")
+                            onBitDepthSelected?.invoke(depth)
                         }
 
                         MESSAGE_CODEC_SELECTED -> {
@@ -545,6 +715,36 @@ class StreamClient(
                             onTargetFps?.invoke(fps)
                         }
 
+                        20 -> {
+                            val message = JSONObject(StreamExtensionPacket.read(input))
+                            if (message.optInt("version") == 1 && message.optString("kind") == "hello") {
+                                extensionReady = true
+                                val fps = message.optInt("fps", 60).coerceIn(1, 240)
+                                val caps = JSONObject().put("version", 1).put("kind", "capabilities")
+                                val prefs = context?.getSharedPreferences("stream-identity", Context.MODE_PRIVATE)
+                                val id = prefs?.getString("id", null) ?: java.util.UUID.randomUUID().toString().also {
+                                    prefs?.edit()?.putString("id", it)?.apply()
+                                }
+                                caps.put("deviceID", id).put("platform", "android").put("tiles", TileGeometry.SUPPORTED_TILES).put("tileSync", 1).put("tileTcp", 1)
+                                val landscape = message.optInt("width", renderWidth) >= message.optInt("height", renderHeight)
+                                val panelLong = maxOf(renderWidth, renderHeight)
+                                val panelShort = minOf(renderWidth, renderHeight)
+                                val probeWidth = if (landscape) panelLong else panelShort
+                                val probeHeight = if (landscape) panelShort else panelLong
+                                val limit = CodecCapabilities.maxStreamSize(preferredMime, probeWidth, probeHeight, fps)
+                                if (limit != null) caps.put("decodeWidth", limit.first).put("decodeHeight", limit.second)
+                                val table = JSONArray()
+                                for (rate in listOf(30, 60, 120)) {
+                                    val entry = CodecCapabilities.maxStreamSize(preferredMime, probeWidth, probeHeight, rate)
+                                    if (entry != null) table.put(JSONObject().put("fps", rate).put("width", entry.first).put("height", entry.second))
+                                }
+                                caps.put("declaredLimits", table)
+                                sendExtension(caps)
+                            } else if (message.optInt("version") == 1 && message.optString("kind") == "tileLayout") {
+                                applyTileLayout(message)
+                            }
+                        }
+
                         MESSAGE_REQUEST_RENDER_SIZE -> {
                             diagLog("Host requested renderer dimensions")
                             sendRenderSize()
@@ -560,8 +760,10 @@ class StreamClient(
                     }
                 }
             } catch (e: IOException) {
+                if (e is java.io.EOFException) endReason = StreamEnd.HOST_CLOSED
                 if (isConnected) {
                     Log.e(TAG, "❌ Read error", e)
+                    diagLog("Stream ended: $endReason (${e.javaClass.simpleName}: ${e.message})")
                 }
             } finally {
                 disconnect()
@@ -620,6 +822,9 @@ class StreamClient(
 
     @Volatile private var udpRunning = false
 
+    /** UDP thread only. The Mac sends video over UDP once it has our hello. */
+    private var udpVideoSeen = false
+
     private fun udpVideoPort(): Int = if (port >= 65534) port else port + 2
 
     private fun startUdpVideo(token: ByteArray) {
@@ -630,44 +835,68 @@ class StreamClient(
         // overflow the socket buffer, and turn one scheduling pause into a
         // missing inter-frame reference plus a visible keyframe recovery gap.
         udpScope.launch {
-            var socket: java.net.DatagramSocket? = null
             try {
-                val activeSocket = java.net.DatagramSocket()
-                socket = activeSocket
-                activeSocket.bindDatagramToWifiIfAvailable()
-                activeSocket.soTimeout = 2000
-                runCatching {
-                    activeSocket.receiveBufferSize = UDP_RECEIVE_BUFFER_SIZE
-                    diagLog("UDP receive buffer: ${activeSocket.receiveBufferSize} bytes")
-                }.onFailure {
-                    diagLog("Unable to enlarge UDP receive buffer: ${it.message}")
-                }
-                udpSocket = activeSocket
-                diagLog("UDP receive worker: ${Thread.currentThread().name}")
-
-                val hello = ByteArray(4 + 32)
-                UDP_HELLO_MAGIC.copyInto(hello, 0)
-                token.copyInto(hello, 4)
-                val helloPacket =
-                    java.net.DatagramPacket(
-                        hello,
-                        hello.size,
-                        java.net.InetSocketAddress(host, udpVideoPort()),
+                // While the control connection lives, nothing else notices that
+                // this path died: the Mac keeps sending and the picture freezes
+                // until the user reconnects. So a failed socket is replaced.
+                val alive =
+                    keepSessionRunning(
+                        backoff = RetryBackoff(),
+                        maxFailures = MAX_UDP_REOPENS,
+                        isWanted = { udpRunning && isConnected },
+                        onFailure = { error, retryInMs ->
+                            diagLog("UDP video failed (${error.javaClass.simpleName}: ${error.message}) — reopening in ${retryInMs}ms")
+                        },
+                        session = { runUdpVideoSession(token) },
                     )
-                activeSocket.send(helloPacket)
-                diagLog("UDP hello sent to $host:${udpVideoPort()}")
-
-                udpReceiveLoop(activeSocket, helloPacket)
-            } catch (e: Exception) {
-                diagLog("UDP video unavailable (${e.javaClass.simpleName}: ${e.message}) — staying on TCP")
+                if (!alive && udpVideoSeen) {
+                    // The Mac has moved the video to UDP, so TCP carries none.
+                    diagLog("Stream ended: UDP video could not be reopened")
+                    disconnect()
+                } else if (!alive) {
+                    diagLog("UDP video unavailable — staying on TCP")
+                }
             } finally {
                 udpRunning = false
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
-                udpSocket = null
+                diagLog("UDP video ended")
             }
+        }
+    }
+
+    /**
+     * One socket's lifetime: a new source port makes the Mac switch over and
+     * send fresh keyframes. Returns once the stream has ended, throws when the
+     * socket or a frame's delivery failed.
+     */
+    private fun runUdpVideoSession(token: ByteArray) {
+        java.net.DatagramSocket().use { activeSocket ->
+            activeSocket.bindDatagramToWifiIfAvailable()
+            activeSocket.soTimeout = 2000
+            runCatching {
+                activeSocket.receiveBufferSize = UDP_RECEIVE_BUFFER_SIZE
+                diagLog("UDP receive buffer: ${activeSocket.receiveBufferSize} bytes")
+            }.onFailure {
+                diagLog("Unable to enlarge UDP receive buffer: ${it.message}")
+            }
+            synchronized(closed) {
+                if (closed.get()) return
+                udpSocket = activeSocket
+            }
+            diagLog("UDP receive worker: ${Thread.currentThread().name}")
+
+            val hello = ByteArray(4 + 32)
+            UDP_HELLO_MAGIC.copyInto(hello, 0)
+            token.copyInto(hello, 4)
+            val helloPacket =
+                java.net.DatagramPacket(
+                    hello,
+                    hello.size,
+                    java.net.InetSocketAddress(host, udpVideoPort()),
+                )
+            activeSocket.send(helloPacket)
+            diagLog("UDP hello sent to $host:${udpVideoPort()}")
+
+            udpReceiveLoop(activeSocket, helloPacket)
         }
     }
 
@@ -683,6 +912,124 @@ class StreamClient(
         wifiNetwork?.bindSocket(this)
     }
 
+    private fun applyTileLayout(message: JSONObject) {
+        if (message.optBoolean("off")) {
+            diagLog("Tile mode off — back to full frames")
+            clearTileMode()
+            requestKeyframe(force = true, reason = "tile mode ended")
+            return
+        }
+        val raw = message.optJSONArray("strips") ?: return
+        val strips = (0 until raw.length()).mapNotNull { i ->
+            raw.optJSONObject(i)?.let { it.optInt("y", -1) to it.optInt("h", -1) }
+        }
+        val geometry = TileGeometry.of(message.optInt("width"), message.optInt("height"), strips)
+        if (geometry == null) {
+            diagLog("Ignoring invalid tile layout: $message")
+            return
+        }
+        synchronized(tileRecoveryNs) { tileRecoveryNs.fill(0L); tileRecoveryRetryPending.fill(false) }
+        tileGrouped = message.optInt("sync") == 1
+        lastCountedTileGroup = 0L
+        tileReassemblers =
+            Array(geometry.strips.size) { tile ->
+                UdpFrameReassembler(
+                    acquireBuffer = ::acquireBuffer,
+                    releaseBuffer = ::releaseBuffer,
+                    onFrame = { frame -> deliverTileFrame(tile, frame.buffer, frame.size, frame.isKeyframe) },
+                    onLoss = { reason -> requestTileKeyframe(tile, "strip $tile: $reason") },
+                    onPacket = { receiverFeedback.packet() },
+                    onAssembly = { id, age -> receiverFeedback.assembled(id, age) },
+                    onLossReport = { missing -> receiverFeedback.loss(missing) },
+                    onLossKind = { kind -> receiverFeedback.lossKind(kind) },
+                    onLateFragment = { receiverFeedback.lateFragment() },
+                    payloadSize = UDP_PAYLOAD_SIZE,
+                    maxFrameSize = MAX_FRAME_SIZE,
+                )
+            }
+        diagLog("Tile mode on: ${geometry.strips.size} strips ${geometry.strips.joinToString("/") { "${it.height}" }} of ${geometry.width}x${geometry.height}")
+        onTileLayout?.invoke(geometry)
+    }
+
+    /** A complete strip access unit, from a UDP reassembler or a TCP message. */
+    private fun deliverTileFrame(
+        tile: Int,
+        buffer: ByteArray,
+        frameSize: Int,
+        isKeyframe: Boolean,
+    ) {
+        val grouped = tileGrouped
+        val group = if (grouped) TileFrameGroup.strip(buffer, frameSize) else null
+        val size = if (group != null) frameSize - TileFrameGroup.PREFIX_SIZE else frameSize
+        val callback = onTileFrameReceived
+        if (callback != null && (!grouped || group != null)) {
+            callback.invoke(tile, buffer, size, System.nanoTime(), isKeyframe, group)
+        } else {
+            releaseBuffer(buffer)
+        }
+        // Strips of one captured frame count as one frame.
+        val newFrame = group == null || group.id > lastCountedTileGroup
+        if (group != null && newFrame) lastCountedTileGroup = group.id
+        updateStats(size, countFrame = newFrame)
+    }
+
+    private fun receiveTileFrame(input: DataInputStream) {
+        val header = TileTcpFrameHeader.read(input, MAX_FRAME_SIZE)
+        val buffer = acquireBuffer(header.size)
+        input.readFully(buffer, 0, header.size)
+        // The layout comes first on this same stream, so a strip outside it is stale.
+        if (header.tile in 0 until (tileReassemblers?.size ?: 0)) {
+            deliverTileFrame(header.tile, buffer, header.size, header.isKeyframe)
+        } else {
+            releaseBuffer(buffer)
+        }
+    }
+
+    private fun clearTileMode() {
+        if (tileReassemblers == null) return
+        tileReassemblers = null
+        onTileLayout?.invoke(null)
+    }
+
+    /** One strip lost its reference chain: ask for that strip's IDR only. */
+    fun requestTileKeyframe(
+        tile: Int,
+        reason: String,
+    ) {
+        if (tile !in tileRecoveryNs.indices) return
+        onTileBroken?.invoke(tile)
+        val now = System.nanoTime()
+        val retryAfterMs =
+            synchronized(tileRecoveryNs) {
+                val waitNs = TILE_RECOVERY_INTERVAL_NS - (now - tileRecoveryNs[tile])
+                if (waitNs > 0) {
+                    // Throttled: retry once the window passes instead of dropping
+                    // the request — a strip waiting for an IDR on a still screen
+                    // would otherwise never recover.
+                    if (tileRecoveryRetryPending[tile]) return
+                    tileRecoveryRetryPending[tile] = true
+                    waitNs / 1_000_000L + 1
+                } else {
+                    tileRecoveryNs[tile] = now
+                    0L
+                }
+            }
+        if (retryAfterMs > 0) {
+            touchScope.launch {
+                kotlinx.coroutines.delay(retryAfterMs)
+                synchronized(tileRecoveryNs) { tileRecoveryRetryPending[tile] = false }
+                if (tileReassemblers != null) requestTileKeyframe(tile, "$reason (retry)")
+            }
+            return
+        }
+        diagLog("Requesting strip keyframe: $reason")
+        runCatching {
+            touchExecutor.execute {
+                sendExtension(JSONObject().put("version", 1).put("kind", "tileKeyframe").put("tile", tile))
+            }
+        }
+    }
+
     private fun udpReceiveLoop(
         socket: java.net.DatagramSocket,
         helloPacket: java.net.DatagramPacket,
@@ -690,6 +1037,7 @@ class StreamClient(
         val datagram = ByteArray(1500)
         val packet = java.net.DatagramPacket(datagram, datagram.size)
         var lastHelloNs = System.nanoTime()
+        var lastExpireNs = lastHelloNs
 
         val reassembler =
             UdpFrameReassembler(
@@ -715,6 +1063,11 @@ class StreamClient(
                     diagLog(reason)
                     requestKeyframe(reason = reason)
                 },
+                onPacket = { receiverFeedback.packet() },
+                onAssembly = { id, age -> receiverFeedback.assembled(id, age) },
+                onLossReport = { missing -> receiverFeedback.loss(missing) },
+                onLossKind = { kind -> receiverFeedback.lossKind(kind) },
+                onLateFragment = { receiverFeedback.lateFragment() },
                 payloadSize = UDP_PAYLOAD_SIZE,
                 maxFrameSize = MAX_FRAME_SIZE,
             )
@@ -736,19 +1089,42 @@ class StreamClient(
                     // DatagramPacket.receive() overwrites packet.length with the
                     // received datagram size. Restore full capacity before reuse.
                     packet.length = datagram.size
+                    val nowNs = System.nanoTime()
+                    var timeout = reassembler.receiveTimeoutMs(nowNs)
+                    tileReassemblers?.forEach { timeout = minOf(timeout, it.receiveTimeoutMs(nowNs)) }
+                    if (socket.soTimeout != timeout) socket.soTimeout = timeout
                     socket.receive(packet)
                 } catch (_: java.net.SocketTimeoutException) {
+                    val nowNs = System.nanoTime()
+                    lastExpireNs = nowNs
+                    reassembler.expire(nowNs)
+                    tileReassemblers?.forEach { it.expire(nowNs) }
                     continue
-                } catch (_: Exception) {
-                    break
                 }
 
-                reassembler.acceptPacket(datagram, packet.length, System.nanoTime())
+                udpVideoSeen = true
+                silence?.heard()
+                val tiles = tileReassemblers
+                val packetNs = System.nanoTime()
+                if (packet.length > 10 && datagram[8].toInt() and TILE_FLAG != 0) {
+                    // Strip datagram: the reserved byte carries the strip index.
+                    tiles?.getOrNull(datagram[9].toInt() and 0xFF)?.acceptPacket(datagram, packet.length, packetNs)
+                } else if (tiles == null) {
+                    reassembler.acceptPacket(datagram, packet.length, packetNs)
+                }
+                // Deadlines must also run while packets keep arriving. Only the
+                // socket timeout used to run them, and one busy strip kept the
+                // socket from ever timing out: another strip's incomplete IDR
+                // then waited forever and that strip froze for good.
+                if (packetNs - lastExpireNs >= EXPIRE_CHECK_INTERVAL_NS) {
+                    lastExpireNs = packetNs
+                    reassembler.expire(packetNs)
+                    tiles?.forEach { it.expire(packetNs) }
+                }
             }
         } finally {
             reassembler.close()
         }
-        diagLog("UDP video loop ended")
     }
 
     /**
@@ -799,7 +1175,16 @@ class StreamClient(
      */
     fun sendPing() {
         if (!isConnected) return
+        // Checked here, not in the send below: a dead link can block that write.
+        if (silence?.tick() == true) {
+            diagLog("Stream ended: nothing from the Mac for $SILENT_PINGS_BEFORE_DEAD pings")
+            disconnect()
+            return
+        }
         touchScope.launch {
+            if (System.nanoTime() - lastDecoderStatsAt >= 2_000_000_000L) {
+                publishReceiverFeedback(0.0, 0.0, 0)
+            }
             try {
                 (controlOutputStream ?: outputStream)?.let { out ->
                     val buffer = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
@@ -815,13 +1200,15 @@ class StreamClient(
     }
 
     private fun handlePong(timestampBytes: ByteArray) {
+        silence?.heard()
         val sentTime = ByteBuffer.wrap(timestampBytes).order(ByteOrder.LITTLE_ENDIAN).long
         val rttMs = (System.nanoTime() - sentTime) / 1_000_000.0
+        receiverFeedback.ping(rttMs)
         onLatencyMeasured?.invoke(rttMs)
     }
 
-    private fun updateStats(bytes: Int) {
-        activeRateWindow.record(bytes, System.nanoTime())?.let { sample ->
+    private fun updateStats(bytes: Int, countFrame: Boolean = true) {
+        activeRateWindow.record(bytes, System.nanoTime(), countFrame)?.let { sample ->
             onStats?.invoke(sample.fps, sample.mbps)
         }
     }
@@ -894,6 +1281,8 @@ class StreamClient(
     }
 
     fun disconnect() {
+        // The receive loop and UI can both end the same session.
+        if (!closed.compareAndSet(false, true)) return
         isConnected = false
         cleanup()
         onConnectionStatus?.invoke(false)
@@ -902,26 +1291,18 @@ class StreamClient(
 
     private fun cleanup() {
         activeRateWindow.reset()
-        try {
-            udpRunning = false
-            try {
-                udpSocket?.close()
-            } catch (_: Exception) {
-            }
-            udpSocket = null
-            isControlConnected = false
-            controlOutputStream?.close()
-            controlInputStream?.close()
-            controlSocket?.close()
-            outputStream?.close()
-            inputStream?.close()
-            socket?.close()
-
-            shutdownExecutor(udpExecutor)
-            shutdownExecutor(touchExecutor)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error during cleanup", e)
+        udpRunning = false
+        isControlConnected = false
+        // Close sockets directly: closing a buffered input stream first can
+        // wait for its reader's lock while that reader is blocked in read().
+        // Socket.close unblocks both reads and writes and closes its streams.
+        synchronized(closed) {
+            closeStreamTransports(socket, controlSocket, udpSocket, listOf(udpExecutor, touchExecutor))
         }
+        networkScope.cancel()
+        udpScope.cancel()
+        touchScope.cancel()
+        udpSocket = null
         controlOutputStream = null
         controlInputStream = null
         controlSocket = null
@@ -930,24 +1311,18 @@ class StreamClient(
         socket = null
     }
 
-    private fun shutdownExecutor(executor: ExecutorService) {
-        executor.shutdown()
-        try {
-            if (!executor.awaitTermination(500, TimeUnit.MILLISECONDS)) {
-                executor.shutdownNow()
-                executor.awaitTermination(200, TimeUnit.MILLISECONDS)
-            }
-        } catch (_: InterruptedException) {
-            executor.shutdownNow()
-            Thread.currentThread().interrupt()
-        }
-    }
-
     private fun diagLog(msg: String) = DiagLog.log("SC", msg)
 
     companion object {
         private const val TAG = "StreamClient"
         private const val CONTROL_CONNECT_TIMEOUT_MS = 800
+        private const val HANDSHAKE_TIMEOUT_MS = 5000
+
+        /** About 5 s at the 250 ms ping interval: longer than a normal Wi-Fi roam. */
+        private const val SILENT_PINGS_BEFORE_DEAD = 20
+
+        /** Failures in a row before giving up on UDP; the waits add up to about 6 s. */
+        private const val MAX_UDP_REOPENS = 5
         // DSCP CS5 where the Android/network stack permits it. This matches
         // the host's .signaling service class so touch and RTT packets can use
         // the Wi-Fi control queue instead of waiting behind video datagrams.
@@ -973,7 +1348,14 @@ class StreamClient(
         private const val MESSAGE_CLIENT_SUPPORTS_RENDER_SIZE = 13
         private const val MESSAGE_REQUEST_RENDER_SIZE = 14
         private const val MESSAGE_CLIENT_RENDER_SIZE = 15
+        private const val MESSAGE_CLIENT_MAIN10 = 16
+        private const val MESSAGE_BIT_DEPTH_SELECTED = 17
+        private const val MESSAGE_CLIENT_NEEDS_EIGHT_BIT = 18
+        private const val MESSAGE_TILE_FRAME = 21
         private val UDP_HELLO_MAGIC = "SSUD".toByteArray()
+        private const val TILE_FLAG = 2
+        private const val TILE_RECOVERY_INTERVAL_NS = 250_000_000L
+        private const val EXPIRE_CHECK_INTERVAL_NS = 5_000_000L
         private const val UDP_PAYLOAD_SIZE = 1200
         private const val UDP_RECEIVE_BUFFER_SIZE = 8 * 1024 * 1024
         private const val FRAME_FLAG_KEYFRAME = 1

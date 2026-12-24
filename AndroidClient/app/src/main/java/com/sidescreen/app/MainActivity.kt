@@ -10,19 +10,26 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.hardware.usb.UsbManager
 import android.media.MediaFormat
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.MotionEvent
 import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintLayout
@@ -37,16 +44,28 @@ import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 private fun mainDiag(msg: String) = DiagLog.log("MA", msg)
 
 class MainActivity : AppCompatActivity() {
+    private var pairingPanelLayout: PairingPanelLayout? = null
     private lateinit var wirelessController: WirelessTabController
     private val pairedHostStorage by lazy { PairedHostStorage(this) }
     private val cameraPerm by lazy { CameraPermissionManager(this) }
+    private val bleEndpointResolver by lazy { BleEndpointResolver(this) }
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesManager
-    private var videoDecoder: VideoDecoder? = null
+    @Volatile private var videoDecoder: VideoDecoder? = null
+    private val decoderBackoff = RetryBackoff(DECODER_RETRY_DELAYS_MS)
+    private val streamWifiLock by lazy { StreamWifiLock(this) }
+
+    // Tile mode: one SurfaceView + decoder per strip, stacked so SurfaceFlinger
+    // composes them (no GL pass). Decoders are read from the UDP thread.
+    private var tileContainer: FrameLayout? = null
+    private var tileGeometry: TileGeometry? = null
+    private var tileDecoders = AtomicReferenceArray<VideoDecoder?>(0)
+    @Volatile private var tileGate: TileFrameGate? = null
     private var streamClient: StreamClient? = null
     private var currentSurfaceHolder: SurfaceHolder? = null
     private var displayWidth = 0 // 0 = no config received yet
@@ -58,6 +77,18 @@ class MainActivity : AppCompatActivity() {
     private val monitorUpdateLock = Any()
     private var lastStatsUiUpdateNs = 0L
     private var lastLatencyUiUpdateNs = 0L
+    private var pendingBleReconnect: PairedHostStorage.Entry? = null
+    private var bleResolution: BleEndpointResolver.Cancellation? = null
+
+    // Wireless reconnect. Main thread only.
+    private var endpointRace: EndpointRace<StreamClient.WirelessConnectError>? = null
+    private val reconnectPolicy = ReconnectPolicy()
+    private val reconnectHandler = Handler(Looper.getMainLooper())
+    private var reconnecting = false
+    private var reconnectAttemptRunning = false
+    private var inForeground = false
+    private var lastBleLookupMs = 0L
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
 
     // For dragging stats overlay
     private var isDraggingOverlay = false
@@ -70,6 +101,8 @@ class MainActivity : AppCompatActivity() {
     // Checklist status handler
     private val checklistHandler = Handler(Looper.getMainLooper())
     private var checklistRunnable: Runnable? = null
+    private var expectedDisconnect = false // main thread: set by disconnect()
+    private var connectionLostDialog: android.app.AlertDialog? = null
     private var isConnected = false // Track connection state to prevent checklist conflicts
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -129,6 +162,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyModeVisibility(mode: ConnectionMode) {
+        pairingPanelLayout?.setWireless(mode == ConnectionMode.WIRELESS)
         binding.usbModeContent.visibility = if (mode == ConnectionMode.USB) View.VISIBLE else View.GONE
         binding.wirelessModeContent.visibility = if (mode == ConnectionMode.WIRELESS) View.VISIBLE else View.GONE
         // USB checklist polls 127.0.0.1:port every 2s via adb-reverse to verify Mac
@@ -140,6 +174,7 @@ class MainActivity : AppCompatActivity() {
             stopChecklistUpdates()
         } else {
             startChecklistUpdates()
+            if (::wirelessController.isInitialized) wirelessController.hide()
         }
     }
 
@@ -177,14 +212,21 @@ class MainActivity : AppCompatActivity() {
                         idleMacIp = binding.idleMacIp,
                         repairTitle = binding.repairTitle,
                         repairMessage = binding.repairMessage,
+                        discoveryPanel = binding.wirelessDiscoveryPanel,
+                        discoveryStatus = binding.wirelessDiscoveryStatus,
+                        discoveryResults = binding.wirelessDiscoveryResults,
+                        discoveryRefresh = binding.wirelessDiscoveryRefresh,
                     ),
                 storage = pairedHostStorage,
                 cameraPerm = cameraPerm,
                 onConnectRequested = { host, port, token, deviceName, macName ->
                     connectWireless(host, port, token, deviceName, macName)
                 },
+                onReconnectRequested = { entry -> resolveAndReconnect(entry) },
             )
         wirelessController.bind()
+        pairingPanelLayout = PairingPanelLayout(binding.settingsPanel, binding.wirelessModeContent,
+            binding.wirelessDiscoveryPanel, prefs.connectionMode == ConnectionMode.WIRELESS)
         binding.wirelessDisconnectButton.setOnClickListener { disconnect() }
         if (prefs.connectionMode == ConnectionMode.WIRELESS) {
             wirelessController.show()
@@ -216,7 +258,184 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == WirelessTabController.REQ_CAMERA) {
             val granted = grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED
             wirelessController.onCameraPermissionResult(granted)
+        } else if (requestCode == BlePermissions.REQUEST_CODE) {
+            val entry = pendingBleReconnect
+            pendingBleReconnect = null
+            if (entry != null) {
+                if (BlePermissions.isGranted(this)) {
+                    discoverEndpointAndConnect(entry)
+                } else {
+                    mainDiag("BLE permission denied — using saved endpoint")
+                    wirelessController.connectResolvedEntry(entry, discoveredOverBle = false)
+                }
+            }
         }
+    }
+
+    private fun resolveAndReconnect(entry: PairedHostStorage.Entry) {
+        bleResolution?.cancel()
+        bleResolution = null
+
+        if (!packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_BLUETOOTH_LE)) {
+            mainDiag("BLE unsupported — using saved endpoint")
+            wirelessController.connectResolvedEntry(entry, discoveredOverBle = false)
+            return
+        }
+        if (!BlePermissions.isGranted(this)) {
+            pendingBleReconnect = entry
+            BlePermissions.request(this)
+            return
+        }
+        discoverEndpointAndConnect(entry)
+    }
+
+    /** Tries the saved address right away while BLE looks up the current one. */
+    private fun discoverEndpointAndConnect(entry: PairedHostStorage.Entry) {
+        val race = EndpointRace<StreamClient.WirelessConnectError>(entry.host)
+        endpointRace = race
+        lastBleLookupMs = SystemClock.elapsedRealtime()
+        bleResolution?.cancel()
+        bleResolution =
+            bleEndpointResolver.resolve(entry.token) { endpoint ->
+                bleResolution = null
+                if (isFinishing || isDestroyed || endpointRace !== race) return@resolve
+                if (endpoint == null) mainDiag("No authenticated BLE endpoint found for ${entry.host}:${entry.port}")
+                applyRaceStep(entry, race.lookupFinished(endpoint?.host))
+            }
+        wirelessController.connectResolvedEntry(entry, discoveredOverBle = false)
+    }
+
+    private fun applyRaceStep(
+        entry: PairedHostStorage.Entry,
+        step: EndpointRace.Step<StreamClient.WirelessConnectError>,
+    ) {
+        when (step) {
+            is EndpointRace.Step.Wait -> Unit
+            is EndpointRace.Step.Fail -> {
+                endpointRace = null
+                finishFailedAttempt(step.error)
+            }
+            is EndpointRace.Step.Connect -> {
+                endpointRace = null
+                mainDiag("BLE reports the Mac at ${step.host}, not ${entry.host}")
+                dropPendingClient()
+                // BLE advertises the Mac's base port. A paired extra display
+                // has its own port; keep that slot while refreshing the IP.
+                wirelessController.connectResolvedEntry(entry.copy(host = step.host), discoveredOverBle = true)
+            }
+        }
+    }
+
+    /** Closes an attempt that has not connected yet; its callbacks are then ignored. */
+    private fun dropPendingClient() {
+        val pending = streamClient
+        streamClient = null
+        pending?.disconnect()
+    }
+
+    private fun finishFailedAttempt(error: StreamClient.WirelessConnectError) {
+        if (reconnecting && error !is StreamClient.WirelessConnectError.TokenRejected) {
+            scheduleReconnect()
+            return
+        }
+        endReconnect()
+        reconnectPolicy.reset()
+        wirelessController.onConnectError(error)
+    }
+
+    // ==================== Automatic reconnect (wireless) ====================
+
+    private fun startReconnect(entry: PairedHostStorage.Entry) {
+        reconnecting = true
+        mainDiag("Stream dropped, reconnecting to ${entry.host}:${entry.port}")
+        connectionLostDialog?.dismiss()
+        connectionLostDialog =
+            android.app.AlertDialog
+                .Builder(this)
+                .setTitle("Connection lost")
+                .setMessage("Reconnecting to ${entry.macName}…")
+                .setCancelable(false)
+                .setNegativeButton("Stop") { _, _ -> cancelReconnect() }
+                .show()
+        watchWifi()
+        scheduleReconnect()
+    }
+
+    private fun scheduleReconnect() {
+        reconnectAttemptRunning = false
+        reconnectHandler.removeCallbacksAndMessages(null)
+        if (!reconnecting || !inForeground) return // onResume starts a fresh window
+        val delayMs = reconnectPolicy.nextDelayMs(SystemClock.elapsedRealtime())
+        if (delayMs == null) {
+            mainDiag("Automatic reconnect gave up after ${reconnectPolicy.attemptCount} attempts")
+            endReconnect()
+            reconnectPolicy.reset()
+            wirelessController.onStreamDisconnected()
+            showConnectionLost()
+            return
+        }
+        reconnectHandler.postDelayed(::attemptReconnect, delayMs)
+    }
+
+    private fun attemptReconnect() {
+        reconnectHandler.removeCallbacksAndMessages(null)
+        if (!reconnecting) return
+        val entry = pairedHostStorage.load() ?: return cancelReconnect()
+        reconnectAttemptRunning = true
+        // The address rarely changes, and Android silently drops scans started
+        // more than five times in 30 s: skip BLE at first, then space it out.
+        val mayScan =
+            reconnectPolicy.attemptCount > 1 &&
+                SystemClock.elapsedRealtime() - lastBleLookupMs >= BLE_LOOKUP_INTERVAL_MS &&
+                packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_BLUETOOTH_LE) &&
+                BlePermissions.isGranted(this)
+        if (mayScan) {
+            discoverEndpointAndConnect(entry)
+        } else {
+            wirelessController.connectResolvedEntry(entry, discoveredOverBle = false)
+        }
+    }
+
+    private fun cancelReconnect() {
+        endReconnect()
+        reconnectPolicy.reset()
+        dropPendingClient()
+        wirelessController.onStreamDisconnected()
+    }
+
+    /** Leaves reconnect mode, whether it worked, failed or was cancelled. */
+    private fun endReconnect() {
+        reconnecting = false
+        reconnectAttemptRunning = false
+        reconnectHandler.removeCallbacksAndMessages(null)
+        endpointRace = null
+        bleResolution?.cancel()
+        bleResolution = null
+        wifiCallback?.let { callback ->
+            runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
+        }
+        wifiCallback = null
+        connectionLostDialog?.dismiss()
+        connectionLostDialog = null
+    }
+
+    /** Wi-Fi coming back beats waiting for the next scheduled attempt. */
+    private fun watchWifi() {
+        if (wifiCallback != null) return
+        val callback =
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        // Only bring a waiting attempt forward, never start a second one.
+                        if (reconnecting && inForeground && !reconnectAttemptRunning) attemptReconnect()
+                    }
+                }
+            }
+        val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        runCatching {
+            getSystemService(ConnectivityManager::class.java).registerNetworkCallback(request, callback)
+            wifiCallback = callback
+        }.onFailure { mainDiag("Wi-Fi watch unavailable: ${it.message}") }
     }
 
     /**
@@ -445,6 +664,40 @@ class MainActivity : AppCompatActivity() {
 
         // Initial status
         updateStatus("Ready to connect")
+    }
+
+    /**
+     * Main thread, before [isConnected] changes. A stream that ends without
+     * [disconnect] (cable pulled, adb gone, Mac stopped) gets a dialog: the
+     * last frame otherwise stays on screen and looks like a frozen stream.
+     */
+    private fun noteConnectionStatus(connected: Boolean) {
+        if (connected) {
+            expectedDisconnect = false
+            connectionLostDialog?.dismiss()
+            connectionLostDialog = null
+            return
+        }
+        if (!isConnected || expectedDisconnect || isFinishing || isDestroyed) return
+        showConnectionLost()
+    }
+
+    private fun showConnectionLost() {
+        connectionLostDialog?.dismiss()
+        val usb = prefs.connectionMode == ConnectionMode.USB
+        connectionLostDialog =
+            android.app.AlertDialog
+                .Builder(this)
+                .setTitle("Connection lost")
+                .setMessage(
+                    if (usb) {
+                        "The stream from the Mac stopped. Check the USB cable and that USB debugging is still allowed, then connect again."
+                    } else {
+                        "The stream from the Mac stopped. Check that both devices are on the same Wi-Fi and that the Mac is still streaming, then connect again."
+                    },
+                ).setPositiveButton("OK", null)
+                .setOnDismissListener { connectionLostDialog = null }
+                .show()
     }
 
     private fun showError(message: String) {
@@ -901,27 +1154,225 @@ class MainActivity : AppCompatActivity() {
                     displayHeight,
                     mime,
                     targetFps = hostTargetFps,
+                    bitDepth = streamClient?.streamBitDepth ?: 8,
+                    onTenBitFailure = { reason -> streamClient?.requestEightBitFallback(reason) },
+                    onLost = { lost ->
+                        runOnUiThread {
+                            if (videoDecoder === lost) {
+                                videoDecoder = null
+                                lost.release()
+                                retryDecoder(holder)
+                            }
+                        }
+                    },
                 )
+            decoderBackoff.started(SystemClock.elapsedRealtime())
             // Wire up buffer release callback
             videoDecoder?.onFrameDecoded = { buffer ->
                 streamClient?.releaseBuffer(buffer)
             }
+            videoDecoder?.onStages = { stages -> streamClient?.reportStages(stages) }
             videoDecoder?.onKeyframeRequired = { force, reason ->
                 streamClient?.requestKeyframe(force = force, reason = reason)
             }
+            videoDecoder?.onReceiverStats = { fps, age, pending ->
+                streamClient?.reportDecoderStats(fps, age, pending)
+            }
             videoDecoder?.onFrameStats = { fps, jitterMs ->
+                streamClient?.reportPresentationStats(fps, jitterMs)
                 mainDiag("Rendered FPS: ${"%.1f".format(fps)}, jitter=${"%.1f".format(jitterMs)}ms")
             }
             streamClient?.requestKeyframe(force = true, reason = "decoder initialized")
             mainDiag("Decoder initialized OK ${displayWidth}x$displayHeight mime=$mime, videoDecoder=$videoDecoder")
             log("✅ Decoder initialized ${displayWidth}x$displayHeight $mime (${displayObj?.refreshRate ?: 60f}Hz)")
         } catch (e: Exception) {
+            streamClient?.requestEightBitFallback("Decoder initialization: ${e.message}")
             mainDiag("Decoder init FAILED: ${e.message}")
             log("❌ Failed to initialize decoder: ${e.message}")
             runOnUiThread {
                 updateStatus("Video decoder failed: ${e.message}")
             }
+            retryDecoder(holder)
         }
+    }
+
+    /** Main thread. Without a surface there is nothing to do: its return creates the decoder. */
+    private fun retryDecoder(holder: SurfaceHolder) {
+        val delayMs = decoderBackoff.failed(SystemClock.elapsedRealtime())
+        mainDiag("Decoder lost or failed — trying again in ${delayMs}ms")
+        binding.root.postDelayed({
+            if (videoDecoder == null && tileGeometry == null && currentSurfaceHolder === holder && holder.surface.isValid) {
+                initializeDecoder(holder)
+            }
+        }, delayMs)
+    }
+
+    /** Main thread. A null geometry returns to the single full-frame surface. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun applyTileLayout(geometry: TileGeometry?) {
+        teardownTiles()
+        if (geometry == null) {
+            binding.surfaceView.visibility = View.VISIBLE // recreates the full-frame decoder
+            return
+        }
+        tileGeometry = geometry
+        val decoders = AtomicReferenceArray<VideoDecoder?>(geometry.strips.size)
+        tileDecoders = decoders
+        val mainHandler = android.os.Handler(mainLooper)
+        tileGate =
+            TileFrameGate(
+                schedule = { delayMs, block -> mainHandler.postDelayed(block, delayMs) },
+                timeoutMs = { streamClient?.tileGateWaitMs() ?: 33L },
+                pacer = FramePacer(::framePacing),
+            )
+        val root = binding.root as ConstraintLayout
+        val container = FrameLayout(this).apply { id = View.generateViewId() }
+        val backoffs = List(geometry.strips.size) { RetryBackoff(DECODER_RETRY_DELAYS_MS) }
+        val params = ConstraintLayout.LayoutParams(0, 0).apply {
+            topToTop = ConstraintLayout.LayoutParams.PARENT_ID
+            bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
+            startToStart = ConstraintLayout.LayoutParams.PARENT_ID
+            endToEnd = ConstraintLayout.LayoutParams.PARENT_ID
+            dimensionRatio = "${geometry.width}:${geometry.height}"
+        }
+        // Directly above the main surface, below the floating controls.
+        root.addView(container, root.indexOfChild(binding.surfaceView) + 1, params)
+        geometry.strips.forEachIndexed { index, strip ->
+            val view = SurfaceView(this)
+            view.holder.setFixedSize(geometry.width, strip.height)
+            view.holder.addCallback(
+                object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {}
+
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        if (tileDecoders === decoders && decoders.get(index) == null) {
+                            createTileDecoder(index, strip.height, holder, decoders, backoffs[index])
+                        }
+                    }
+
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        decoders.getAndSet(index, null)?.release()
+                    }
+                },
+            )
+            container.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 1))
+        }
+        // Whole-pixel strip bounds from the container height: neighbours share
+        // an edge exactly, so no seam or gap at any panel scale.
+        container.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top == oldBottom - oldTop) return@addOnLayoutChangeListener
+            val bounds = geometry.viewBounds(bottom - top)
+            v.post {
+                for (i in bounds.indices) {
+                    val child = (v as FrameLayout).getChildAt(i) ?: continue
+                    val lp = child.layoutParams as FrameLayout.LayoutParams
+                    lp.topMargin = bounds[i].first
+                    lp.height = bounds[i].last - bounds[i].first + 1
+                    child.layoutParams = lp
+                }
+            }
+        }
+        container.setOnTouchListener { view, event ->
+            handleTouch(view, event)
+            true
+        }
+        tileContainer = container
+        // Release the full-frame decoder; it is recreated if tiles end.
+        binding.surfaceView.visibility = View.INVISIBLE
+        mainDiag("Tile surfaces: ${geometry.strips.size} strips of ${geometry.width}x${geometry.height}")
+    }
+
+    /** Read again now and then: both the stream rate and the panel mode can change. */
+    private fun framePacing(): FramePacer.Timing? {
+        val panel =
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay)
+                ?: return null
+        return FramePacer.Timing.of(hostTargetFps, panel.refreshRate, panel.presentationDeadlineNanos)
+    }
+
+    private fun createTileDecoder(
+        index: Int,
+        stripHeight: Int,
+        holder: SurfaceHolder,
+        decoders: AtomicReferenceArray<VideoDecoder?>,
+        backoff: RetryBackoff,
+    ) {
+        val geometry = tileGeometry ?: return
+        // A strip without a decoder stays frozen while the rest of the stream
+        // looks healthy, so nothing else would ever bring it back.
+        fun retry() {
+            tileGate?.stripBroke(index) // the other strips must not wait for it
+            val delayMs = backoff.failed(SystemClock.elapsedRealtime())
+            mainDiag("Tile decoder $index lost or failed — trying again in ${delayMs}ms")
+            binding.root.postDelayed({
+                if (tileDecoders === decoders && decoders.get(index) == null && holder.surface.isValid) {
+                    createTileDecoder(index, stripHeight, holder, decoders, backoff)
+                }
+            }, delayMs)
+        }
+        try {
+            val displayObj =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            val decoder =
+                VideoDecoder(
+                    holder.surface, displayObj, geometry.width, stripHeight, MediaFormat.MIMETYPE_VIDEO_HEVC,
+                    targetFps = hostTargetFps, bitDepth = streamClient?.streamBitDepth ?: 8,
+                    dropStaleOutput = false,
+                    tileGate = tileGate,
+                    tileIndex = index,
+                    onLost = { lost ->
+                        runOnUiThread {
+                            if (decoders.compareAndSet(index, lost, null)) {
+                                lost.release()
+                                retry()
+                            }
+                        }
+                    },
+                )
+            decoder.onFrameDecoded = { buffer -> streamClient?.releaseBuffer(buffer) }
+            decoder.onStages = { stages -> streamClient?.reportStages(stages) }
+            decoder.onKeyframeRequired = { _, reason -> streamClient?.requestTileKeyframe(index, reason) }
+            if (index == 0) {
+                // One strip's decoder stats stand in for the stream (all strips share the codec setup).
+                decoder.onReceiverStats = { fps, age, pending -> streamClient?.reportDecoderStats(fps, age, pending) }
+                decoder.onFrameStats = { fps, jitterMs -> streamClient?.reportPresentationStats(fps, jitterMs) }
+            }
+            decoders.set(index, decoder)
+            backoff.started(SystemClock.elapsedRealtime())
+            streamClient?.requestTileKeyframe(index, "strip decoder ready")
+            mainDiag("Tile decoder $index ready: ${geometry.width}x$stripHeight")
+        } catch (e: Exception) {
+            mainDiag("Tile decoder $index failed: ${e.message}")
+            retry()
+        }
+    }
+
+    private fun teardownTiles() {
+        val decoders = tileDecoders
+        tileDecoders = AtomicReferenceArray(0)
+        tileGate?.close()
+        tileGate = null
+        for (i in 0 until decoders.length()) decoders.getAndSet(i, null)?.release()
+        tileContainer?.let { (binding.root as ConstraintLayout).removeView(it) }
+        tileContainer = null
+        tileGeometry = null
+    }
+
+    /** Main thread: detach the old stream before restoring surfaces or orientation. */
+    private fun resetStreamRenderer() {
+        displayWidth = 0
+        displayHeight = 0
+        hostTargetFps = 0
+        val decoder = videoDecoder
+        videoDecoder = null
+        decoder?.release()
+        teardownTiles()
+        binding.surfaceView.visibility = View.VISIBLE
+        currentSurfaceHolder?.setSizeFromLayout()
+        val params = binding.surfaceView.layoutParams as ConstraintLayout.LayoutParams
+        params.dimensionRatio = null
+        binding.surfaceView.layoutParams = params
+        binding.surfaceView.requestLayout()
     }
 
     private fun applyDisplayConfiguration(
@@ -936,6 +1387,16 @@ class MainActivity : AppCompatActivity() {
         displayRotation = rotation
 
         configureRenderSurface(width, height) {
+            val selectedMime = if (streamClient?.streamCodecIsHevc == false)
+                MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+            // Reconnect may keep the same dimensions while changing codec/depth.
+            // Validate at the point of creation, including legacy HEVC hosts
+            // which never send codecSelected.
+            if (videoDecoder?.let { it.mime != selectedMime ||
+                    it.bitDepth != (streamClient?.streamBitDepth ?: 8) } == true) {
+                videoDecoder?.release()
+                videoDecoder = null
+            }
             if (videoDecoder != null) {
                 videoDecoder?.updateResolution(width, height)
             } else {
@@ -955,16 +1416,31 @@ class MainActivity : AppCompatActivity() {
         log("Display: ${width}x$height @ $rotation°")
     }
 
+    /** Needed on every path: the client advertises tiles whichever way it connects. */
+    private fun setupTileCallbacks() {
+        streamClient?.onTileLayout = { geometry -> runOnUiThread { applyTileLayout(geometry) } }
+        streamClient?.onTileFrameReceived = { tile, data, size, timestamp, isKeyframe, group ->
+            val decoders = tileDecoders
+            val dec = if (tile < decoders.length()) decoders.get(tile) else null
+            if (dec != null) dec.decode(data, size, timestamp, isKeyframe, group) else streamClient?.releaseBuffer(data)
+        }
+        streamClient?.onTileBroken = { tile -> tileGate?.stripBroke(tile) }
+        streamClient?.tileGroupCounts = { tileGate?.takeCounts() ?: (0 to 0) }
+    }
+
     /**
-     * Wire up all StreamClient callbacks. Used by both USB connect() and wireless connectWireless().
+     * Wire up the StreamClient callbacks of a wireless connection (USB connect() has its own).
      */
     private fun setupStreamClientCallbacks() {
+        val client = streamClient ?: return
+        streamClient?.wifiLockMode = { streamWifiLock.mode }
+        setupTileCallbacks()
         streamClient?.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
             val dec = videoDecoder
             if (dec != null) {
                 dec.decode(frameData, frameSize, timestamp, isKeyframe)
             } else {
-                mainDiag("FRAME DROPPED: videoDecoder is null!")
+                streamClient?.releaseBuffer(frameData)
             }
         }
 
@@ -978,7 +1454,22 @@ class MainActivity : AppCompatActivity() {
 
         streamClient?.onConnectionStatus = { connected ->
             runOnUiThread {
+                if (streamClient !== client) return@runOnUiThread // replaced or cancelled attempt
+                if (!connected) resetStreamRenderer()
+                val now = SystemClock.elapsedRealtime()
+                val lostEntry =
+                    if (connected || !isConnected || expectedDisconnect || isFinishing || isDestroyed) {
+                        null
+                    } else {
+                        pairedHostStorage.load()?.takeIf { reconnectPolicy.shouldReconnect(client.endReason, now) }
+                    }
+                if (connected) {
+                    endReconnect()
+                    reconnectPolicy.sessionStarted(now)
+                }
+                if (lostEntry == null) noteConnectionStatus(connected)
                 isConnected = connected
+                streamWifiLock.set(connected && prefs.connectionMode == ConnectionMode.WIRELESS)
                 if (connected) {
                     updateStatus("Connected - Streaming active")
                 } else {
@@ -1026,10 +1517,22 @@ class MainActivity : AppCompatActivity() {
                         // Don't restart checklist (it conflicts with wireless on Mac).
                         // Tell wireless controller to show the idle/reconnect UI.
                         wirelessController.onStreamDisconnected()
+                        lostEntry?.let(::startReconnect)
                     } else {
                         log("📋 Restarting checklist updates")
                         startChecklistUpdates()
                     }
+                }
+            }
+        }
+
+        streamClient?.onBitDepthSelected = { depth ->
+            // Runs before display config. Drop the old decoder even at identical
+            // dimensions, so an 8-bit fallback never reuses the Main10 session.
+            runOnUiThread {
+                if (videoDecoder?.bitDepth != depth) {
+                    videoDecoder?.release()
+                    videoDecoder = null
                 }
             }
         }
@@ -1047,6 +1550,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Use the full presentation area, never the previous stream's letterboxed SurfaceView. */
+    private fun availableRendererSize(): Pair<Int, Int> {
+        val parent = binding.surfaceView.parent as? View
+        return RendererSizePolicy.resolve(
+            parent?.width ?: 0, parent?.height ?: 0,
+            resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels,
+        )
+    }
+
     private fun connectWireless(
         host: String,
         port: Int,
@@ -1054,33 +1566,37 @@ class MainActivity : AppCompatActivity() {
         deviceName: String,
         macName: String,
     ) {
-        val rendererWidth = binding.surfaceView.width
-        val rendererHeight = binding.surfaceView.height
+        val (rendererWidth, rendererHeight) = availableRendererSize()
+        val client = StreamClient(host, port, applicationContext, rendererWidth, rendererHeight)
+        streamClient = client
+        setupStreamClientCallbacks()
+        // Retries follow each other, so a dead address must not hold one up for long.
+        val connectTimeoutMs = if (reconnecting) 3000 else 5000
         lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                log("Connecting wirelessly to $host:$port...")
-                streamClient =
-                    StreamClient(
-                        host,
-                        port,
-                        applicationContext,
-                        rendererWidth,
-                        rendererHeight,
-                    )
-                setupStreamClientCallbacks()
-                streamClient?.connectWireless(token, deviceName)
-                // NOTE: onConnectSuccess is fired from the onConnectionStatus(true)
-                // listener (above) right after handshake OK — not here. This line
-                // would otherwise run AFTER the receive loop exits, i.e. AFTER
-                // disconnect, incorrectly transitioning back to CONNECTED.
-            } catch (e: StreamClient.WirelessConnectError) {
-                runOnUiThread {
-                    wirelessController.onConnectError(e)
+            val error =
+                try {
+                    log("Connecting wirelessly to $host:$port...")
+                    // NOTE: onConnectSuccess is fired from the onConnectionStatus(true)
+                    // listener right after handshake OK — not here. This call only
+                    // returns when the receive loop exits, i.e. AFTER disconnect.
+                    client.connectWireless(token, deviceName, connectTimeoutMs)
+                    return@launch
+                } catch (e: StreamClient.WirelessConnectError) {
+                    e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("Wireless connect failed: ${e.message}")
+                    StreamClient.WirelessConnectError.NetworkUnreachable
                 }
-            } catch (e: Exception) {
-                log("Wireless connect failed: ${e.message}")
-                runOnUiThread {
-                    wirelessController.onConnectError(StreamClient.WirelessConnectError.NetworkUnreachable)
+            runOnUiThread {
+                if (streamClient !== client) return@runOnUiThread // replaced or cancelled attempt
+                val race = endpointRace
+                val entry = pairedHostStorage.load()
+                if (race != null && entry != null) {
+                    applyRaceStep(entry, race.savedFailed(error))
+                } else {
+                    finishFailedAttempt(error)
                 }
             }
         }
@@ -1090,8 +1606,7 @@ class MainActivity : AppCompatActivity() {
         host: String,
         port: Int,
     ) {
-        val rendererWidth = binding.surfaceView.width
-        val rendererHeight = binding.surfaceView.height
+        val (rendererWidth, rendererHeight) = availableRendererSize()
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 log("Connecting to $host:$port...")
@@ -1103,6 +1618,7 @@ class MainActivity : AppCompatActivity() {
                         renderWidth = rendererWidth,
                         renderHeight = rendererHeight,
                     )
+                setupTileCallbacks()
                 streamClient?.onFrameReceived = { frameData, frameSize, timestamp, isKeyframe ->
                     val dec = videoDecoder
                     if (dec != null) {
@@ -1128,8 +1644,11 @@ class MainActivity : AppCompatActivity() {
 
                 streamClient?.onConnectionStatus = { connected ->
                     runOnUiThread {
+                        if (!connected) resetStreamRenderer()
+                        noteConnectionStatus(connected)
                         // Update connection state flag
                         isConnected = connected
+                        streamWifiLock.set(connected && prefs.connectionMode == ConnectionMode.WIRELESS)
 
                         if (connected) {
                             updateStatus("Connected - Streaming active")
@@ -1185,7 +1704,18 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                streamClient?.onTargetFps = { fps ->
+                streamClient?.onBitDepthSelected = { depth ->
+            // Runs before display config. Drop the old decoder even at identical
+            // dimensions, so an 8-bit fallback never reuses the Main10 session.
+            runOnUiThread {
+                if (videoDecoder?.bitDepth != depth) {
+                    videoDecoder?.release()
+                    videoDecoder = null
+                }
+            }
+        }
+
+        streamClient?.onTargetFps = { fps ->
                     handleTargetFps(fps)
                 }
 
@@ -1227,18 +1757,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun disconnect() {
+        expectedDisconnect = true
+        endReconnect()
+        reconnectPolicy.reset()
         stopPingTimer()
+        streamWifiLock.set(false)
         streamClient?.disconnect()
-        // Reset display config so next connect defers decoder init until config arrives
-        displayWidth = 0
-        displayHeight = 0
-        runOnUiThread {
-            currentSurfaceHolder?.setSizeFromLayout()
-            val params = binding.surfaceView.layoutParams as ConstraintLayout.LayoutParams
-            params.dimensionRatio = null
-            binding.surfaceView.layoutParams = params
-            binding.surfaceView.requestLayout()
-        }
+        resetStreamRenderer()
         log("Disconnected")
     }
 
@@ -1440,7 +1965,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        inForeground = true
+        if (reconnecting && !reconnectAttemptRunning) {
+            reconnectPolicy.restartWindow(SystemClock.elapsedRealtime())
+            scheduleReconnect()
+        }
+        if (::wirelessController.isInitialized) wirelessController.onForeground()
+    }
+
+    override fun onPause() {
+        inForeground = false
+        if (::wirelessController.isInitialized) wirelessController.onBackground()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        if (::wirelessController.isInitialized) wirelessController.onBackground()
+        teardownTiles()
+        bleResolution?.cancel()
+        bleResolution = null
         super.onDestroy()
         stopChecklistUpdates()
         cleanup()
@@ -1473,7 +2018,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateChecklist() {
         // Skip if connected (to prevent socket conflicts)
-        if (isConnected) return
+        if (isConnected || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
 
         // Check Developer Mode (if we can run this app with USB debugging, dev mode is enabled)
         val isDeveloperModeEnabled =
@@ -1595,5 +2140,9 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val MONITOR_UPDATE_INTERVAL_NS = 1_000_000_000L
+        private const val BLE_LOOKUP_INTERVAL_MS = 10_000L
+
+        /** The last one repeats: the hardware may be busy with another app for a while. */
+        private val DECODER_RETRY_DELAYS_MS = longArrayOf(250, 1_000, 3_000)
     }
 }

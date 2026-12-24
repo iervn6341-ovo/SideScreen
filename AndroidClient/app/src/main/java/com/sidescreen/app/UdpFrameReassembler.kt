@@ -17,6 +17,18 @@ internal data class ReassembledUdpFrame(
  * reference chain and forces a large IDR. This window tolerates one-frame
  * reordering while bounding added latency and memory.
  */
+internal enum class UdpLossKind {
+    /** The next frame had started and the incomplete one outlasted the reorder grace. */
+    GAP_WAITED,
+
+    /** Two newer frames had started, whatever the incomplete one's age. */
+    GAP_SKIPPED,
+
+    /** The incomplete frame reached the hard assembly deadline. */
+    DEADLINE,
+    OTHER,
+}
+
 internal class UdpFrameReassembler(
     private val acquireBuffer: (Int) -> ByteArray,
     private val releaseBuffer: (ByteArray) -> Unit,
@@ -24,8 +36,13 @@ internal class UdpFrameReassembler(
     private val onLoss: (String) -> Unit,
     private val payloadSize: Int = 1200,
     private val maxFrameSize: Int = 16 * 1024 * 1024,
-    private val maxInProgressFrames: Int = 3,
+    private val maxInProgressFrames: Int = 8,
     private val reorderGraceNs: Long = 12_000_000L,
+    private val onPacket: () -> Unit = {},
+    private val onAssembly: (Long, Double) -> Unit = { _, _ -> },
+    private val onLossReport: (Int) -> Unit = {},
+    private val onLossKind: (UdpLossKind) -> Unit = {},
+    private val onLateFragment: () -> Unit = {},
 ) {
     private data class Assembly(
         val frameId: Long,
@@ -45,6 +62,23 @@ internal class UdpFrameReassembler(
     private val maxFragments = (maxFrameSize + payloadSize - 1) / payloadSize
     private var lastDeliveredFrameId = 0L
     private var waitingForKeyframe = false
+    private var lastKeyframeAskNs = 0L
+
+    // Newest frame given up on: its later fragments mean the wait was too short.
+    private var abandonedThroughFrameId = 0L
+
+    /**
+     * How long an incomplete frame may wait. Wi-Fi delivered every fragment
+     * declared missing, only up to ~100 ms late (2026-11-02: 36 deadlines, 881
+     * late fragments, 0 lost), and each give-up cost a strip IDR and a visible
+     * hitch. A late fragment stretches the wait to cover what was seen; a calm
+     * link brings it back down.
+     */
+    private var deadlineNs = BASE_DEADLINE_NS
+    private var lastLateNs = 0L
+    private val abandonedStarts = LinkedHashMap<Long, Long>() // frame id → first packet
+
+    val deadlineMs: Long get() = deadlineNs / 1_000_000L
 
     fun acceptPacket(
         packet: ByteArray,
@@ -61,13 +95,32 @@ internal class UdpFrameReassembler(
 
         if (fragmentCount !in 1..maxFragments || fragmentIndex >= fragmentCount) return
         if (payloadLength <= 0 || payloadLength > payloadSize) return
+        onPacket()
         if (frameId <= lastDeliveredFrameId) return
-        if (waitingForKeyframe && !isKeyframe) return
+        if (frameId <= abandonedThroughFrameId) {
+            onLateFragment()
+            abandonedStarts[frameId]?.let { start ->
+                deadlineNs = (nowNs - start + DEADLINE_MARGIN_NS).coerceIn(deadlineNs, MAX_DEADLINE_NS)
+            }
+            lastLateNs = nowNs
+        }
+        // P-frames after an IDR still being assembled are kept: dropping them
+        // broke the chain again right after the IDR recovered it.
+        if (waitingForKeyframe && !isKeyframe && frames.none { (id, a) -> a.isKeyframe && id < frameId }) {
+            // The IDR asked for may have been lost whole, or its request
+            // dropped: nothing else would ever ask again, and this stream
+            // (one strip, in tile mode) would stay frozen while others move.
+            if (frames.values.none { it.isKeyframe } && nowNs - lastKeyframeAskNs >= KEYFRAME_WAIT_RETRY_NS) {
+                lastKeyframeAskNs = nowNs
+                onLoss("still waiting for keyframe at frame $frameId")
+            }
+            return
+        }
 
         var assembly = frames[frameId]
         if (assembly == null) {
             if (frames.size >= maxInProgressFrames) {
-                declareLoss("UDP reassembly window exhausted at frame $frameId")
+                declareLoss(nowNs, "UDP reassembly window exhausted at frame $frameId")
                 if (!isKeyframe) return
             }
 
@@ -85,7 +138,7 @@ internal class UdpFrameReassembler(
             assembly.fragmentCount != fragmentCount ||
             assembly.isKeyframe != isKeyframe
         ) {
-            declareLoss("inconsistent UDP metadata for frame $frameId")
+            declareLoss(nowNs, "inconsistent UDP metadata for frame $frameId")
             return
         }
 
@@ -93,7 +146,7 @@ internal class UdpFrameReassembler(
 
         val offset = fragmentIndex * payloadSize
         if (offset + payloadLength > assembly.buffer.size) {
-            declareLoss("invalid UDP payload bounds for frame $frameId")
+            declareLoss(nowNs, "invalid UDP payload bounds for frame $frameId")
             return
         }
 
@@ -107,6 +160,23 @@ internal class UdpFrameReassembler(
         drainCompletedFrames(nowNs)
     }
 
+    /** Only incomplete assemblies get a deadline. Blocking receive wakes as
+     * soon as new data arrives, even when the idle timeout is long. */
+    fun receiveTimeoutMs(nowNs: Long): Int {
+        val oldest = frames.values.minOfOrNull { it.firstPacketNs } ?: return 2000
+        return ((oldest + deadlineNs - nowNs + 999_999L) / 1_000_000L).coerceIn(1, 2000).toInt()
+    }
+
+    fun expire(nowNs: Long) {
+        if (lastLateNs != 0L && nowNs - lastLateNs >= CALM_RESET_NS) {
+            deadlineNs = BASE_DEADLINE_NS
+            lastLateNs = 0L
+        }
+        if (frames.values.any { nowNs - it.firstPacketNs >= deadlineNs }) {
+            declareLoss(nowNs, "UDP incomplete frame deadline", UdpLossKind.DEADLINE)
+        }
+    }
+
     fun close() {
         releaseAllAssemblies()
     }
@@ -117,7 +187,7 @@ internal class UdpFrameReassembler(
                 val keyframe = frames.values.firstOrNull { it.isKeyframe && it.isComplete } ?: return
                 releaseAssembliesBefore(keyframe.frameId)
                 frames.remove(keyframe.frameId)
-                deliver(keyframe)
+                deliver(keyframe, nowNs)
                 waitingForKeyframe = false
                 continue
             }
@@ -132,7 +202,7 @@ internal class UdpFrameReassembler(
 
             if (expected?.isComplete == true) {
                 frames.remove(expectedFrameId)
-                deliver(expected)
+                deliver(expected, nowNs)
                 continue
             }
 
@@ -140,7 +210,7 @@ internal class UdpFrameReassembler(
             if (completeKeyframe != null) {
                 releaseAssembliesBefore(completeKeyframe.frameId)
                 frames.remove(completeKeyframe.frameId)
-                deliver(completeKeyframe)
+                deliver(completeKeyframe, nowNs)
                 waitingForKeyframe = false
                 continue
             }
@@ -154,14 +224,17 @@ internal class UdpFrameReassembler(
 
             if (waitedTooLong || skippedTwoFrames) {
                 declareLoss(
+                    nowNs,
                     "UDP frame gap: expected=$expectedFrameId newest=$newestFrameId",
+                    if (skippedTwoFrames) UdpLossKind.GAP_SKIPPED else UdpLossKind.GAP_WAITED,
                 )
             }
             return
         }
     }
 
-    private fun deliver(assembly: Assembly) {
+    private fun deliver(assembly: Assembly, nowNs: Long) {
+        onAssembly(assembly.frameId, (nowNs - assembly.firstPacketNs) / 1_000_000.0)
         lastDeliveredFrameId = assembly.frameId
         onFrame(
             ReassembledUdpFrame(
@@ -173,7 +246,15 @@ internal class UdpFrameReassembler(
         )
     }
 
-    private fun declareLoss(reason: String) {
+    private fun declareLoss(nowNs: Long, reason: String, kind: UdpLossKind = UdpLossKind.OTHER) {
+        lastKeyframeAskNs = nowNs
+        onLossReport(frames.values.sumOf { it.fragmentCount - it.fragmentsReceived })
+        onLossKind(kind)
+        for (assembly in frames.values) {
+            abandonedStarts[assembly.frameId] = assembly.firstPacketNs
+            if (abandonedStarts.size > 32) abandonedStarts.remove(abandonedStarts.keys.first())
+        }
+        if (frames.isNotEmpty()) abandonedThroughFrameId = maxOf(abandonedThroughFrameId, frames.lastKey())
         releaseAllAssemblies()
         waitingForKeyframe = true
         onLoss(reason)
@@ -211,6 +292,12 @@ internal class UdpFrameReassembler(
             (bytes[offset + 3].toLong() and 0xFF)
 
     private companion object {
+        private const val BASE_DEADLINE_NS = 50_000_000L
+        private const val MAX_DEADLINE_NS = 160_000_000L
+        private const val DEADLINE_MARGIN_NS = 15_000_000L
+        private const val CALM_RESET_NS = 10_000_000_000L
+        private const val KEYFRAME_WAIT_RETRY_NS = 1_000_000_000L
+
         const val HEADER_SIZE = 10
         const val KEYFRAME_FLAG = 1
     }

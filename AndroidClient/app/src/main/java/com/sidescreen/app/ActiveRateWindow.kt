@@ -29,6 +29,7 @@ internal class ActiveRateWindow(
     fun record(
         newBytes: Int,
         nowNs: Long,
+        countFrame: Boolean = true,
     ): ActiveRateSample? {
         val resumedAfterIdle =
             lastFrameNs?.let { previous ->
@@ -46,7 +47,7 @@ internal class ActiveRateWindow(
 
         lastFrameNs = nowNs
         bytes += newBytes.coerceAtLeast(0)
-        frames++
+        if (countFrame) frames++
 
         val start = windowStartNs ?: return null
         if (nowNs < start) {

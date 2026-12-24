@@ -40,6 +40,24 @@ class ActiveRateWindowTest {
     }
 
     @Test
+    fun stripsOfOneFrameCountOnceButAllTheirBytesCount() {
+        val window =
+            ActiveRateWindow(
+                reportIntervalNs = 1_000_000_000,
+                idleResetNs = 500_000_000,
+            )
+
+        assertNull(window.record(0, 1_000_000_000))
+        assertNull(window.record(1_000_000, 1_400_000_000))
+        assertNull(window.record(1_000_000, 1_400_000_000, countFrame = false))
+        assertNull(window.record(1_000_000, 1_800_000_000))
+        val sample = window.record(1_000_000, 2_000_000_000, countFrame = false)
+
+        assertEquals(2.0, sample?.fps ?: 0.0, 0.001)
+        assertEquals(32.0, sample?.mbps ?: 0.0, 0.001)
+    }
+
+    @Test
     fun resetDropsPreviousCounters() {
         val window =
             ActiveRateWindow(
