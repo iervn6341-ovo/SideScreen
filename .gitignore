@@ -45,6 +45,9 @@ dist/
 *.o
 *.dSYM/
 
+# Local code-signing choice (scripts/codesign_identity.sh)
+.codesign-identity
+
 # Env
 .env
 .env.local

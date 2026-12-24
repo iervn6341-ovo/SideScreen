@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -15,13 +15,15 @@ echo ""
 echo "[1/5] Building macOS..."
 cd "$ROOT_DIR/MacHost"
 swift build -c release 2>&1 | tail -3
+BIN_DIR="$(swift build -c release --show-bin-path)"
 echo "  OK"
 
 # 2. Create .app bundle (keeps permissions across rebuilds)
 echo "[2/5] Creating .app bundle..."
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
-cp .build/release/SideScreen "$APP_DIR/Contents/MacOS/"
+cp "$BIN_DIR/SideScreen" "$APP_DIR/Contents/MacOS/"
+python3 "$ROOT_DIR/scripts/bundle_swift_resources.py" "$BIN_DIR" "$ROOT_DIR/MacHost/.build/checkouts" "$APP_DIR"
 
 if [ -f "Resources/AppIcon.icns" ]; then
     cp Resources/AppIcon.icns "$APP_DIR/Contents/Resources/"
@@ -54,11 +56,24 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Side Screen needs screen recording access to capture your virtual display.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SideScreen uses the local network to help your tablet find this Mac and connect for streaming.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_sidescreen-lan._tcp</string>
+        <string>_sidescreen._tcp</string>
+        <string>_sidescreen-v._udp</string>
+        <string>_sidescreen-ipad._tcp</string>
+    </array>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Side Screen uses Bluetooth to let your paired tablet discover this Mac's current Wi-Fi address.</string>
 </dict>
 </plist>
 EOF
 
-codesign --force --deep --sign - --entitlements "$ROOT_DIR/MacHost/SideScreen.entitlements" "$APP_DIR" 2>/dev/null
+# A stable certificate keeps Screen Recording granted across rebuilds.
+IDENTITY="$("$SCRIPT_DIR/codesign_identity.sh")"
+codesign --force --deep --sign "$IDENTITY" --timestamp=none --entitlements "$ROOT_DIR/MacHost/SideScreen.entitlements" "$APP_DIR"
 echo "  OK"
 
 # 3. Build Android

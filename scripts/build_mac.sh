@@ -22,16 +22,20 @@ rm -rf .build
 
 # Build fresh (Universal Binary: arm64 + x86_64)
 echo "Building macOS Host (arm64)..."
-swift build -c release --arch arm64
+# Separate scratch paths: newer SwiftPM builds report the same bin path for
+# every --arch, so the second build would overwrite the first before lipo.
+swift build -c release --arch arm64 --scratch-path .build/arm64
+ARM64_BIN_DIR="$(swift build -c release --arch arm64 --scratch-path .build/arm64 --show-bin-path)"
 
 echo "Building macOS Host (x86_64)..."
-swift build -c release --arch x86_64
+swift build -c release --arch x86_64 --scratch-path .build/x86_64
+X86_64_BIN_DIR="$(swift build -c release --arch x86_64 --scratch-path .build/x86_64 --show-bin-path)"
 
 echo "Creating Universal Binary..."
 mkdir -p ".build/release-universal"
 lipo -create \
-  .build/arm64-apple-macosx/release/SideScreen \
-  .build/x86_64-apple-macosx/release/SideScreen \
+  "$ARM64_BIN_DIR/SideScreen" \
+  "$X86_64_BIN_DIR/SideScreen" \
   -output .build/release-universal/SideScreen
 
 # Create .app bundle
@@ -45,6 +49,7 @@ mkdir -p "$APP_DIR/Contents/Resources"
 
 # Copy universal binary
 cp .build/release-universal/SideScreen "$APP_DIR/Contents/MacOS/"
+python3 "$ROOT_DIR/scripts/bundle_swift_resources.py" "$ARM64_BIN_DIR" "$ROOT_DIR/MacHost/.build/arm64/checkouts" "$APP_DIR"
 
 # No LaunchAgent plist needed for SMAppService.mainApp
 
@@ -88,9 +93,14 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <string>Side Screen needs screen recording access to capture your virtual display and stream it to your Android device.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Side Screen needs Local Network access so your Android tablet can connect to the Mac over WiFi for wireless mode. Without this, only USB-tethered connections work.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Side Screen uses Bluetooth to let your paired tablet discover this Mac's current Wi-Fi address.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_sidescreen._tcp</string>
+        <string>_sidescreen-lan._tcp</string>
+        <string>_sidescreen-v._udp</string>
+        <string>_sidescreen-ipad._tcp</string>
     </array>
 </dict>
 </plist>

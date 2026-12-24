@@ -33,6 +33,7 @@ echo ""
 echo "📦 Building macOS app..."
 cd MacHost
 swift build -c release
+BIN_DIR="$(swift build -c release --show-bin-path)"
 cd "$ROOT_DIR"
 echo "  ✓ macOS app built"
 
@@ -45,7 +46,8 @@ mkdir -p "$APP_DIR/MacOS"
 mkdir -p "$APP_DIR/Resources"
 
 # Copy executable
-cp MacHost/.build/release/SideScreen "$APP_DIR/MacOS/SideScreen"
+cp "$BIN_DIR/SideScreen" "$APP_DIR/MacOS/SideScreen"
+python3 "$ROOT_DIR/scripts/bundle_swift_resources.py" "$BIN_DIR" "$ROOT_DIR/MacHost/.build/checkouts" "$APP_NAME"
 
 # Create Info.plist
 cat > "$APP_DIR/Info.plist" << 'PLIST'
@@ -73,6 +75,17 @@ cat > "$APP_DIR/Info.plist" << 'PLIST'
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SideScreen uses the local network to help your tablet find this Mac and connect for streaming.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_sidescreen-lan._tcp</string>
+        <string>_sidescreen._tcp</string>
+        <string>_sidescreen-v._udp</string>
+        <string>_sidescreen-ipad._tcp</string>
+    </array>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Side Screen uses Bluetooth to let your paired tablet discover this Mac's current Wi-Fi address.</string>
     <key>LSUIElement</key>
     <false/>
 </dict>
